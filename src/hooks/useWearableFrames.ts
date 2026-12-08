@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { fetchFrameStatus, fetchLatestFrameBlob } from '../services/deviceApi';
+import { readCameraStream } from '../services/mjpeg';
 import type { DeviceSourceMode } from '../types/deviceProtocol';
 
 export function validateWearableFramePayload(params: {
@@ -65,12 +65,6 @@ export function useWearableFrames({
 
   const objectUrlRef = useRef<string | null>(null);
   const latestBlobRef = useRef<Blob | null>(null);
-  const lastSequenceRef = useRef<number | null>(null);
-  const lastStatusRef = useRef<DeviceSourceMode>('disconnected');
-  const inFlightRef = useRef<boolean>(false);
-  const sessionIdRef = useRef<number>(0);
-  const backoffMsRef = useRef<number>(pollIntervalMs);
-
   const revokeCurrentUrl = useCallback(() => {
     if (objectUrlRef.current) {
       URL.revokeObjectURL(objectUrlRef.current);
@@ -80,127 +74,67 @@ export function useWearableFrames({
   }, []);
 
   useEffect(() => {
-    sessionIdRef.current += 1;
-    const currentSession = sessionIdRef.current;
-
-    if (!enabled) {
-      revokeCurrentUrl();
-      setImageUrl(null);
-      setSequence(null);
-      setFrameAgeMs(null);
-      setIsStale(true);
-      setDimensions(null);
-      setErrorMessage(null);
-      lastSequenceRef.current = null;
-      lastStatusRef.current = 'disconnected';
-      return;
-    }
-
-    // Reset sequence & previous URL when deviceId changes or re-enabled
+    const controller = new AbortController();
+    let retry: ReturnType<typeof setTimeout>;
     revokeCurrentUrl();
     setImageUrl(null);
     setSequence(null);
-    lastSequenceRef.current = null;
-    lastStatusRef.current = 'disconnected';
-    backoffMsRef.current = pollIntervalMs;
+    setLastReceivedTimestamp(null);
+    setFrameAgeMs(null);
+    setIsStale(true);
+    setDimensions(null);
+    setConnectionStatus('disconnected');
+    setErrorMessage(null);
+    if (!enabled) return;
 
-    let cancelled = false;
-    let timerId: ReturnType<typeof setTimeout> | null = null;
-    const abortController = new AbortController();
-
-    const pollOnce = async () => {
-      if (cancelled || sessionIdRef.current !== currentSession || inFlightRef.current) return;
-      inFlightRef.current = true;
-
+    const connect = async () => {
       try {
-        const status = await fetchFrameStatus(deviceId, abortController.signal);
-        if (cancelled || sessionIdRef.current !== currentSession) return;
-
-        // If device reconnected after disconnect, force reload even if sequence restarted at 0/1
-        if (lastStatusRef.current === 'disconnected' && status.connectionStatus !== 'disconnected') {
-          lastSequenceRef.current = null;
-        }
-        lastStatusRef.current = status.connectionStatus;
-
-        setConnectionStatus(status.connectionStatus);
-        setFrameAgeMs(status.frameAgeMs);
-        setIsStale(status.stale || !status.frameAvailable);
-        setLastReceivedTimestamp(status.lastReceivedTimestamp);
-        setErrorMessage(null);
-        backoffMsRef.current = pollIntervalMs;
-
-        const shouldFetchFrame =
-          status.frameAvailable &&
-          status.sequence !== null &&
-          (status.sequence !== lastSequenceRef.current || status.sequence < (lastSequenceRef.current ?? 0));
-
-        if (shouldFetchFrame) {
-          const latest = await fetchLatestFrameBlob(deviceId, abortController.signal);
-          if (cancelled || sessionIdRef.current !== currentSession) return;
-
-          const check = validateWearableFramePayload({
-            expectedDeviceId: deviceId,
-            responseDeviceIdHeader: latest.deviceIdHeader,
-            mimeType: latest.blob.type,
-            byteSize: latest.blob.size,
-            frameAgeMs: status.frameAgeMs,
-            staleFlag: latest.stale,
-          });
-          if (!check.ok) {
-            setErrorMessage(check.reason || 'Invalid wearable frame received.');
-            return;
-          }
-
-          const candidateUrl = URL.createObjectURL(latest.blob);
+        const response = await fetch(`/api/device/frame/stream?deviceId=${encodeURIComponent(deviceId)}`, {
+          signal: controller.signal, cache: 'no-store',
+        });
+        if (!response.ok || !response.body) throw new Error('Camera stream unavailable');
+        for await (const frame of readCameraStream(response.body)) {
+          if (controller.signal.aborted) break;
+          const url = URL.createObjectURL(frame.blob);
           try {
-            const decodedDims = await verifyImageUrlDecodes(candidateUrl);
-            if (cancelled || sessionIdRef.current !== currentSession) {
-              URL.revokeObjectURL(candidateUrl);
-              return;
+            const size = await verifyImageUrlDecodes(url);
+            if (controller.signal.aborted) {
+              URL.revokeObjectURL(url);
+              break;
             }
-            const prevUrl = objectUrlRef.current;
-            objectUrlRef.current = candidateUrl;
-            latestBlobRef.current = latest.blob;
-            lastSequenceRef.current = latest.sequence ?? status.sequence;
-
-            setImageUrl(candidateUrl);
-            setDimensions(decodedDims);
-            setSequence(lastSequenceRef.current);
-            setIsStale(latest.stale);
-            if (prevUrl) {
-              URL.revokeObjectURL(prevUrl);
-            }
-          } catch (decodeErr: any) {
-            URL.revokeObjectURL(candidateUrl);
-            if (!cancelled && sessionIdRef.current === currentSession) {
-              setErrorMessage(decodeErr?.message || 'Wearable JPEG failed image decode validation.');
-            }
+            const old = objectUrlRef.current;
+            objectUrlRef.current = url;
+            latestBlobRef.current = frame.blob;
+            setDimensions(size);
+            setImageUrl(url);
+            setSequence(frame.sequence);
+            setLastReceivedTimestamp(frame.timestamp);
+            const age = Math.max(0, Date.now() - frame.timestamp);
+            setFrameAgeMs(age);
+            setIsStale(age > 5000);
+            setConnectionStatus(deviceId.startsWith('SIM-') ? 'simulator' : 'hardware');
+            setErrorMessage(null);
+            if (old) URL.revokeObjectURL(old);
+          } catch (error) {
+            URL.revokeObjectURL(url);
+            throw error;
           }
-        } else if (!status.frameAvailable) {
-          revokeCurrentUrl();
-          setImageUrl(null);
-          setSequence(null);
-          lastSequenceRef.current = null;
         }
-      } catch (err: any) {
-        if (cancelled || sessionIdRef.current !== currentSession || err?.name === 'AbortError') return;
-        setErrorMessage(err?.message || 'Wearable frame poll error');
-        backoffMsRef.current = Math.min(8000, backoffMsRef.current * 2);
+      } catch (error) {
+        if (!controller.signal.aborted) setErrorMessage(error instanceof Error ? error.message : 'Camera stream interrupted');
       } finally {
-        inFlightRef.current = false;
-        if (!cancelled && sessionIdRef.current === currentSession) {
-          timerId = setTimeout(pollOnce, backoffMsRef.current);
+        if (!controller.signal.aborted) {
+          setIsStale(true);
+          setConnectionStatus('disconnected');
+          retry = setTimeout(connect, pollIntervalMs);
         }
       }
     };
-
-    pollOnce();
-
+    void connect();
     return () => {
-      cancelled = true;
-      abortController.abort();
-      if (timerId) clearTimeout(timerId);
-      inFlightRef.current = false;
+      controller.abort();
+      clearTimeout(retry);
+      revokeCurrentUrl();
     };
   }, [deviceId, enabled, pollIntervalMs, revokeCurrentUrl]);
 

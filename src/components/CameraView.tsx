@@ -528,7 +528,7 @@ export const CameraView = forwardRef<CameraViewHandle, CameraViewProps>(
                 <div className="absolute top-3 left-3 z-20 flex flex-wrap items-center gap-2 rounded-lg bg-background/90 border border-border px-2.5 py-1 text-xs font-mono tabular-nums">
                   <Cpu className="h-3.5 w-3.5 text-primary" />
                   <span>
-                    {wearableDeviceId} · OV2640 · Seq #{wearableFrames.sequence ?? '—'}
+                    {wearableDeviceId} · MJPEG · Seq #{wearableFrames.sequence ?? '—'}
                     {wearableFrames.dimensions
                       ? ` · ${wearableFrames.dimensions.width}×${wearableFrames.dimensions.height}`
                       : ''}
@@ -553,7 +553,7 @@ export const CameraView = forwardRef<CameraViewHandle, CameraViewProps>(
                     : 'Waiting for Wearable JPEG Frames'}
                 </p>
                 <p className="text-xs max-w-sm">
-                  Listening for authenticated headband OV2640 JPEG frames on{' '}
+                  Listening for authenticated headband camera frames on{' '}
                   <span className="font-mono">POST /api/device/frame</span> for{' '}
                   <span className="font-mono text-foreground">{wearableDeviceId}</span>. Forward-only baseline VL53L0X (no downward drop-off sensor).
                 </p>

@@ -1,3 +1,4 @@
+import { readCameraStream } from "../src/services/mjpeg";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -5,7 +6,9 @@ import type http from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createSentraApp } from "../server";
 import { buildWearableLiveSystemInstruction, extractPcmFromWav16k } from "../server/audio/liveWearableTurn";
-import { resolveLiveModelName } from "../server/liveVoiceGateway";
+import { once } from "node:events";
+import { WebSocket } from "ws";
+import { attachLiveVoiceWebSocket, resolveLiveModelName } from "../server/liveVoiceGateway";
 import { createWavHeader } from "../server/validation";
 
 const OP_TOKEN = "pairing-test-operator-token";
@@ -98,6 +101,7 @@ describe("Two-Board Backend Pairing (ESP32-S3 + Separate ESP32-CAM)", () => {
       });
     });
 
+    attachLiveVoiceWebSocket({ server, gateway: created.gateway, store: created.store });
     s3Token = await registerDevice(baseUrl, s3Id, "S3 Sensor Controller", {
       camera: false,
       forwardToF: true,
@@ -583,4 +587,42 @@ describe("Two-Board Backend Pairing (ESP32-S3 + Separate ESP32-CAM)", () => {
     });
     expect(withoutFrame).toContain("NO fresh camera image is attached");
   });
+  it("streams consecutive camera uploads over one paired controller connection", async () => {
+    const options = { sequence: 1, bootSession: "multipart-test" };
+    expect((await uploadFrame(camId, camToken, JPEG_FRAME_A, options)).status).toBe(200);
+    const controller = new AbortController();
+    try {
+      const response = await fetch(`${baseUrl}/api/device/frame/stream?deviceId=${s3Id}`, { signal: controller.signal });
+      expect(response.headers.get("content-type")).toContain("multipart/x-mixed-replace");
+      const frames = readCameraStream(response.body!);
+      const first = await frames.next();
+      expect(Buffer.from(await first.value!.blob.arrayBuffer())).toEqual(JPEG_FRAME_A);
+      expect((await uploadFrame(camId, camToken, JPEG_FRAME_B, { ...options, sequence: 2 })).status).toBe(200);
+      const second = await frames.next();
+      expect(second.value?.sequence).toBeGreaterThan(first.value!.sequence);
+      expect(Buffer.from(await second.value!.blob.arrayBuffer())).toEqual(JPEG_FRAME_B);
+    } finally {
+      controller.abort();
+    }
+  });
+
+  it("delivers consecutive binary relay frames to the paired preview", async () => {
+    const socket = new WebSocket(baseUrl.replace("http:", "ws:") + "/api/device/frame/relay", {
+      headers: { "X-Device-Id": camId, "X-Device-Token": camToken },
+    });
+    try {
+      await once(socket, "open");
+      for (const jpeg of [JPEG_FRAME_B, JPEG_FRAME_A]) {
+        const received = new Promise<void>(resolve => {
+          const unsubscribe = gatewayRef.onFrame(s3Id, () => { unsubscribe(); resolve(); });
+        });
+        socket.send(jpeg);
+        await received;
+        expect(gatewayRef.getLatestFrame(s3Id).frame?.buffer).toEqual(jpeg);
+      }
+    } finally {
+      socket.terminate();
+    }
+  });
+
 });

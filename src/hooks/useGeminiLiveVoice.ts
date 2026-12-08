@@ -15,6 +15,7 @@ export interface LiveVoiceHookOptions {
   voiceName?: LiveVoiceName;
   muted?: boolean;
   volume?: number;
+  memories?: SentraMemoryItem[];
   captureBrowserSnapshot?: () => Promise<{ dataUrl: string | null; timestamp: number | null }>;
   onMemorySaved?: (item: SentraMemoryItem) => void;
   onHardwareEvent?: (evt: { event: string; distanceCm?: number | null; deviceId?: string }) => void;
@@ -84,11 +85,19 @@ export function useGeminiLiveVoice(options: LiveVoiceHookOptions) {
   const deviceIdRef = useRef(options.deviceId);
   deviceIdRef.current = options.deviceId;
   const onMemorySavedRef = useRef(options.onMemorySaved);
+  const memoriesRef = useRef(options.memories);
+  memoriesRef.current = options.memories;
   onMemorySavedRef.current = options.onMemorySaved;
   const onHardwareEventRef = useRef(options.onHardwareEvent);
   onHardwareEventRef.current = options.onHardwareEvent;
   const onTurnCompleteRef = useRef(options.onTurnComplete);
   onTurnCompleteRef.current = options.onTurnComplete;
+
+  useEffect(() => {
+    if (wsRef.current?.readyState === WebSocket.OPEN && status === 'connected') {
+      wsRef.current.send(JSON.stringify({ type: 'memory_context', memories: options.memories || [] }));
+    }
+  }, [options.memories, status]);
 
   const userTurnBufferRef = useRef('');
   const assistantTurnBufferRef = useRef('');
@@ -283,6 +292,7 @@ export function useGeminiLiveVoice(options: LiveVoiceHookOptions) {
         try {
           const msg = JSON.parse(event.data);
           if (msg.type === 'connected') {
+            ws.send(JSON.stringify({ type: 'memory_context', memories: memoriesRef.current || [] }));
             setStatus('connected');
             setModelUsed(msg.model || 'gemini-3.8-live');
             setHardwareLinked(Boolean(msg.hardwareConnected));

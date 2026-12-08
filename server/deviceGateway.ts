@@ -101,6 +101,7 @@ interface InternalDeviceState {
 export class DeviceGateway {
   private store: SentraEventStore;
   private devices = new Map<string, InternalDeviceState>();
+  private frameListeners = new Map<string, Set<() => void>>();
   private sseClients = new Set<Response>();
   private sweepTimer: NodeJS.Timeout | null = null;
   private heartbeatTimeoutMs: number;
@@ -131,6 +132,17 @@ export class DeviceGateway {
     for (const dev of this.store.listDevices()) {
       this.devices.set(dev.deviceId, this.createEmptyState(dev.deviceId, dev.name, dev.capabilities, dev.isSimulator));
     }
+  }
+
+  public onFrame(deviceId: string, listener: () => void): () => void {
+    const source = this.resolveFrameSourceDeviceId(deviceId);
+    const listeners = this.frameListeners.get(source) ?? new Set<() => void>();
+    this.frameListeners.set(source, listeners);
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+      if (!listeners.size) this.frameListeners.delete(source);
+    };
   }
 
   public startHeartbeatMonitor(): void {
@@ -725,6 +737,7 @@ export class DeviceGateway {
       });
     }
 
+    this.frameListeners.get(params.deviceId)?.forEach(listener => listener());
     const frameStatus = this.getFrameStatus(params.deviceId);
     this.broadcast('frame', frameStatus);
     this.broadcast('telemetry', this.toLiveState(state, now));

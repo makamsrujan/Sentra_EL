@@ -151,6 +151,11 @@ export async function runGeminiLiveWearableTurn(
             },
             inputAudioTranscription: {},
             outputAudioTranscription: {},
+            // This endpoint receives a complete recorded turn, so mark its
+            // boundaries explicitly rather than waiting for automatic VAD.
+            realtimeInputConfig: {
+              automaticActivityDetection: { disabled: true },
+            },
             systemInstruction: buildWearableLiveSystemInstruction({
               sensorsSummary: params.sensorsSummary,
               memoriesSummary: params.memoriesSummary,
@@ -252,7 +257,8 @@ export async function runGeminiLiveWearableTurn(
               },
             });
           }
-          // 2. Stream INMP441 16 kHz mono PCM chunks
+          // 2. Send the bounded 16 kHz mono PCM recording as one activity.
+          connected.sendRealtimeInput({ activityStart: {} });
           for (let offset = 0; offset < pcmInput.length; offset += PCM16_INPUT_CHUNK_BYTES) {
             const slice = pcmInput.subarray(offset, Math.min(pcmInput.length, offset + PCM16_INPUT_CHUNK_BYTES));
             connected.sendRealtimeInput({
@@ -262,8 +268,8 @@ export async function runGeminiLiveWearableTurn(
               },
             });
           }
-          // 3. Signal end of user utterance so gemini-3.8-live responds immediately
-          connected.sendRealtimeInput({ audioStreamEnd: true });
+          // 3. Explicitly end this recorded activity to request a response.
+          connected.sendRealtimeInput({ activityEnd: {} });
         })
         .catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err || "Failed to connect to Live API");

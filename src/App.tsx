@@ -238,10 +238,13 @@ export default function App() {
     fetchMemories()
       .then((serverMemories) => {
         if (!active) return;
-        setMemories(serverMemories);
-        try {
-          localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify(serverMemories));
-        } catch {}
+        setMemories(previous => {
+          const merged = new Map(previous.map(item => [item.id, item]));
+          for (const item of serverMemories) merged.set(item.id, item);
+          const result = Array.from(merged.values()).sort((a, b) => b.timestamp - a.timestamp);
+          try { localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify(result)); } catch {}
+          return result;
+        });
       })
       .catch((err) => {
         if (!active) return;
@@ -1056,6 +1059,7 @@ export default function App() {
   });
 
   const liveVoice = useGeminiLiveVoice({
+    memories,
     deviceId: settings.selectedWearableDeviceId,
     cameraSource: settings.cameraSource,
     voiceName: liveVoicePersona,

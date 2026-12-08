@@ -7,6 +7,8 @@ import {
   Type,
 } from '@google/genai';
 import { WebSocket, WebSocketServer } from 'ws';
+import { hasAccess, sameOrigin } from './access';
+import { validateJpegBuffer } from './validation';
 import { evaluateSensorFusion } from '../src/utils/sensorFusion';
 import type { DeviceGateway } from './deviceGateway';
 import type { SentraEventStore } from './eventStore';
@@ -23,10 +25,15 @@ GROUNDING & HARDWARE RULES:
 2. Baseline wearable hardware has ONE forward-facing VL53L0X ToF sensor and a 6-axis GY-521 MPU6050 IMU (no compass heading, no downward drop-off sensor). Never claim downward cliff/drop-off safety unless the optional sensor is explicitly reported active.
 3. Call get_wearable_telemetry whenever the user asks about distance, obstacles, battery, pitch, or wearable health.
 4. Call capture_wearable_snapshot when the user asks to inspect surroundings using the paired ESP32-CAM camera and no fresh frame arrived in the last 2 seconds.
-5. Call save_contextual_memory when the user asks you to remember where an item or place is located.
+5. Call save_contextual_memory when the user asks you to remember where an item or place is located. Call find_contextual_memory when asked to recall one; saved locations are past observations, not confirmation of the current scene.
 6. Speak concisely in 1 to 2 calm sentences using clock positions ("at 12 o'clock") and human-scale distances ("within arm's reach", "about 1 meter ahead").`;
 
 const sentraLiveTools: FunctionDeclaration[] = [
+  {
+    name: 'find_contextual_memory',
+    description: 'Finds previously saved object or place locations.',
+    parameters: { type: Type.OBJECT, properties: { query: { type: Type.STRING, description: 'Object or place to find.' } }, required: ['query'] },
+  },
   {
     name: 'get_wearable_telemetry',
     description:
@@ -95,7 +102,51 @@ export function attachLiveVoiceWebSocket(params: {
   gateway: DeviceGateway;
   store: SentraEventStore;
 }): WebSocketServer {
-  const wss = new WebSocketServer({ server: params.server, path: '/api/live/voice' });
+  const wss = new WebSocketServer({ noServer: true });
+  const frames = new WebSocketServer({ noServer: true, maxPayload: 512 * 1024, perMessageDeflate: false });
+  const upgrade = (req: http.IncomingMessage, socket: import('node:stream').Duplex, head: Buffer) => {
+    const path = req.url?.split('?')[0];
+    if (path === '/api/live/voice') {
+      if (!hasAccess(req) || !sameOrigin(req)) {
+        socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req));
+      return;
+    }
+    if (path !== '/api/device/frame/relay') {
+      socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    const id = req.headers['x-device-id'];
+    const token = req.headers['x-device-token'];
+    if (typeof id !== 'string' || typeof token !== 'string' || !params.gateway.isPairedCameraTarget(id) ||
+        !params.gateway.authenticateHardwareToken(token, id)) {
+      socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    frames.handleUpgrade(req, socket, head, ws => {
+      ws.on('error', () => ws.terminate());
+      ws.on('message', (data, binary) => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        if (!binary || !Buffer.isBuffer(data) || !validateJpegBuffer(data).ok) {
+          ws.close(1003, 'Expected a JPEG');
+          return;
+        }
+        if (!params.gateway.ingestFrame({ deviceId: id, buffer: data, sourceMode: 'hardware' }).ok) {
+          ws.close(1008, 'Frame rejected');
+        }
+      });
+    });
+  };
+  params.server.on('upgrade', upgrade);
+  wss.once('close', () => {
+    params.server.off('upgrade', upgrade);
+    for (const ws of frames.clients) ws.terminate();
+    frames.close();
+  });
+  params.server.once('close', () => wss.close());
+
 
   wss.on('connection', async (clientWs, req) => {
     const reqUrl = new URL(req.url || '/api/live/voice', 'http://localhost');
@@ -133,6 +184,7 @@ export function attachLiveVoiceWebSocket(params: {
     let lastVideoSentAt = 0;
     let lastPushedWearableFrameAt = 0;
     let lastAlertSequence = -1;
+    let browserMemories: Array<{ label: string; note: string; room: string }> = [];
 
     const sendJson = (payload: Record<string, unknown>) => {
       if (!closed && clientWs.readyState === WebSocket.OPEN) {
@@ -259,12 +311,20 @@ export function attachLiveVoiceWebSocket(params: {
                     at: new Date(now).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
                   };
                   params.store.addMemory(memoryItem);
+                  browserMemories.unshift({ label, note, room });
                   sendJson({ type: 'memory_saved', memory: memoryItem });
                   return {
                     id: call.id,
                     name: call.name,
                     response: { saved: true, memory: memoryItem },
                   };
+                }
+
+                if (call.name === 'find_contextual_memory') {
+                  const query = String(args.query || '').trim().toLowerCase().slice(0, 120);
+                  const memories = [...browserMemories, ...params.store.listMemories()];
+                  const matches = query ? memories.filter(item => `${item.label} ${item.note} ${item.room}`.toLowerCase().includes(query)).slice(0, 10) : [];
+                  return { id: call.id, name: call.name, response: { matches } };
                 }
 
                 return {
@@ -378,7 +438,14 @@ export function attachLiveVoiceWebSocket(params: {
           text?: string;
           deviceId?: string;
           source?: string;
+          memories?: unknown;
         };
+
+        if (msg.type === 'memory_context' && Array.isArray(msg.memories)) {
+          browserMemories = msg.memories.slice(0, 100).filter((item: any) => item && typeof item.label === 'string' && typeof item.note === 'string')
+            .map((item: any) => ({ label: item.label.slice(0, 120), note: item.note.slice(0, 1000), room: typeof item.room === 'string' ? item.room.slice(0, 80) : '' }));
+          return;
+        }
 
         if (msg.type === 'audio' && typeof msg.data === 'string' && msg.data.length > 0) {
           session.sendRealtimeInput({

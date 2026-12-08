@@ -8,6 +8,7 @@ import { DeviceGateway } from './server/deviceGateway';
 import { AudioReplyStore } from './server/audio/audioReplyStore';
 import { processWearableVoiceTurn } from './server/audio/voiceTurnService';
 import { attachLiveVoiceWebSocket, resolveLiveModelName } from './server/liveVoiceGateway';
+import { accessRequired, createAccessCookie, hasAccess, sameOrigin, validOperatorToken } from './server/access';
 import {
   getConfiguredModel,
   getLastWorkingModel,
@@ -60,6 +61,7 @@ function requireOperatorAuth(req: express.Request): { ok: true } | { ok: false; 
     };
   }
   const opHeader = req.header('x-operator-token')?.trim();
+  if (hasAccess(req) && accessRequired()) return { ok: true };
   const provided = opHeader || extractBearerOrHeaderToken(req);
   if (!provided || provided !== opToken) {
     return {
@@ -126,10 +128,42 @@ export function createSentraApp(options?: {
   app.use(express.json({ limit: '15mb' }));
   app.use(express.urlencoded({ extended: true, limit: '15mb' }));
 
+  const loginAttempts = new Map<string, { count: number; until: number }>();
+  app.get('/api/access', (req, res) => res.set('Cache-Control', 'no-store').json({ required: accessRequired(), authenticated: hasAccess(req) }));
+  app.post('/api/access', (req, res) => {
+    if (!sameOrigin(req)) return res.status(403).json({ ok: false });
+    const key = req.ip || 'unknown';
+    const now = Date.now();
+    for (const [ip, attempt] of loginAttempts) if (attempt.until <= now) loginAttempts.delete(ip);
+    const attempt = loginAttempts.get(key) || { count: 0, until: now + 15 * 60 * 1000 };
+    if (attempt.count >= 10) return res.status(429).json({ ok: false, error: 'Too many attempts. Try again later.' });
+    if (typeof req.body?.token !== 'string' || !validOperatorToken(req.body.token.trim())) {
+      attempt.count++;
+      loginAttempts.set(key, attempt);
+      return res.status(401).json({ ok: false, error: 'Incorrect access code.' });
+    }
+    loginAttempts.delete(key);
+    res.setHeader('Set-Cookie', createAccessCookie());
+    return res.set('Cache-Control', 'no-store').json({ ok: true });
+  });
+
+  // Hardware routes authenticate their own device tokens; all other API access
+  // requires the browser session on production deployments.
+  app.use('/api', (req, res, next) => {
+    const hardware = (req.method === 'POST' && ['/device/telemetry', '/device/frame', '/device/ack', '/device/audio/utterance'].includes(req.path)) ||
+      (req.method === 'GET' && (req.path === '/device/poll' || req.path.startsWith('/device/audio/reply/')));
+    if (req.path === '/health' || hardware) return next();
+    if (!sameOrigin(req) || !hasAccess(req)) return res.status(401).json({ ok: false, error: 'SENTRA access required.' });
+    return next();
+  });
+
   // -------------------------------------------------------------
   // SYSTEM HEALTH
   // -------------------------------------------------------------
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', (req, res) => {
+    if (accessRequired() && !hasAccess(req)) {
+      return res.json({ status: store.isAvailable() ? 'ok' : 'degraded' });
+    }
     const primary = gateway.getLiveState();
     const now = Date.now();
     const dbOk = store.isAvailable();
@@ -407,6 +441,10 @@ export function createSentraApp(options?: {
       return res.status(409).json({ ok: false, error: result.error });
     }
 
+    if (req.header('Prefer') === 'return=minimal') {
+      return res.status(204).end();
+    }
+
     return res.json({
       ok: true,
       status: result.status,
@@ -418,6 +456,38 @@ export function createSentraApp(options?: {
       (typeof req.query.deviceId === 'string' ? req.query.deviceId : gateway.getLiveState()?.deviceId) ||
       'ESP32-S3-SENTRA-001';
     return res.json(gateway.getFrameStatus(deviceId));
+  });
+
+  app.get('/api/device/frame/stream', (req, res) => {
+    const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId : 'ESP32-S3-SENTRA-001';
+    res.set({
+      'Content-Type': 'multipart/x-mixed-replace; boundary=sentra',
+      'Cache-Control': 'no-store, no-transform',
+      'X-Accel-Buffering': 'no',
+    });
+    res.flushHeaders();
+    let lastFrame: Buffer | null = null;
+    const idle = setTimeout(() => res.end(), 6000);
+    const sendLatest = () => {
+      if (res.writableNeedDrain || res.destroyed || res.writableEnded) return;
+      const latest = gateway.getLatestFrame(deviceId);
+      if (!latest.frame || latest.stale || latest.frame.buffer === lastFrame) return;
+      const { buffer, sequence, receivedAt } = latest.frame;
+      lastFrame = buffer;
+      idle.refresh();
+      const headers = `--sentra\r\nContent-Type: image/jpeg\r\nContent-Length: ${buffer.length}\r\nX-Frame-Sequence: ${sequence}\r\nX-Frame-Timestamp: ${receivedAt}\r\n\r\n`;
+      res.write(headers);
+      res.write(buffer);
+      res.write('\r\n');
+    };
+    const unsubscribe = gateway.onFrame(deviceId, sendLatest);
+    res.on('drain', sendLatest);
+    res.on('close', () => {
+      clearTimeout(idle);
+      unsubscribe();
+      res.off('drain', sendLatest);
+    });
+    sendLatest();
   });
 
   app.get('/api/device/frame/latest', (req, res) => {

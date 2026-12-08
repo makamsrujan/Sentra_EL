@@ -3,6 +3,7 @@ import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FirebaseProvider } from './contexts/FirebaseContext';
+import { AccessGate } from './components/AccessGate';
 import './index.css';
 
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
@@ -15,8 +16,8 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
 
 createRoot(document.getElementById('root')!).render(
   <ErrorBoundary>
-    <FirebaseProvider>
+    <AccessGate><FirebaseProvider>
       <App />
-    </FirebaseProvider>
+    </FirebaseProvider></AccessGate>
   </ErrorBoundary>
 );
