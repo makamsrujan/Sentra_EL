@@ -145,7 +145,7 @@ export default function App() {
   const [showMobileMoreMenu, setShowMobileMoreMenu] = useState(false);
   const [spokenTranscript, setSpokenTranscript] = useState<string>('');
   const [assistantResponse, setAssistantResponse] = useState<string>(
-    'Enable "Hey SENTRA" hands-free voice, hold Talk, or type a question. Camera is only needed for visual tasks.'
+    'Start a real-time conversation, enable "Hey SENTRA", or type a question. Camera is only needed for visual tasks.'
   );
   const [lastAppError, setLastAppError] = useState<string | null>(null);
 
@@ -1132,37 +1132,6 @@ export default function App() {
     [voice, liveVoice]
   );
 
-  // Spacebar push-to-talk shortcut (skips form inputs cleanly)
-  useEffect(() => {
-    const isEditable = (el: Element | null) =>
-      el != null &&
-      (el.tagName === 'INPUT' ||
-        el.tagName === 'TEXTAREA' ||
-        el.tagName === 'SELECT' ||
-        (el as HTMLElement).isContentEditable);
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && !e.repeat && !isEditable(document.activeElement)) {
-        e.preventDefault();
-        voice.startPushToTalk();
-      }
-    };
-
-    const handleKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && !isEditable(document.activeElement)) {
-        e.preventDefault();
-        voice.stopPushToTalk();
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('keyup', handleKeyUp);
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('keyup', handleKeyUp);
-    };
-  }, [voice]);
-
   // Derived header device status badge (strictly separated)
   const wearableBadge = !activeDevice || !activeDevice.connected
     ? {
@@ -1585,29 +1554,24 @@ export default function App() {
                       ))}
                     </select>
 
-                    <button
-                      type="button"
-                      onClick={handleToggleLiveVoice}
-                      className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-bold border transition-colors ${
-                        liveVoice.status === 'connected' || liveVoice.status === 'connecting'
-                          ? 'bg-destructive text-destructive-foreground border-destructive'
-                          : 'bg-primary text-primary-foreground border-primary hover:brightness-110'
-                      }`}
-                    >
-                      {liveVoice.status === 'connected' || liveVoice.status === 'connecting' ? (
-                        <>
-                          <PhoneOff className="h-3.5 w-3.5" />
-                          <span>{liveVoice.status === 'connecting' ? 'Connecting…' : 'End Live Call'}</span>
-                        </>
-                      ) : (
-                        <>
-                          <PhoneCall className="h-3.5 w-3.5" />
-                          <span>Start Live Voice</span>
-                        </>
-                      )}
-                    </button>
                   </div>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={handleToggleLiveVoice}
+                  className={`flex min-h-[80px] w-full items-center justify-center gap-3 rounded-2xl px-4 py-4 text-xl font-extrabold shadow-lg transition-colors ${
+                    liveVoice.status === 'connected' || liveVoice.status === 'connecting'
+                      ? 'bg-destructive text-destructive-foreground'
+                      : 'bg-primary text-primary-foreground hover:brightness-110'
+                  }`}
+                >
+                  {liveVoice.status === 'connected' || liveVoice.status === 'connecting' ? (
+                    <><PhoneOff className="h-7 w-7" /><span>{liveVoice.status === 'connecting' ? 'Cancel connection' : 'End conversation'}</span></>
+                  ) : (
+                    <><PhoneCall className="h-7 w-7" /><span>Start real-time conversation</span></>
+                  )}
+                </button>
 
                 {liveVoice.error && (
                   <p className="rounded-lg bg-destructive/15 border border-destructive/40 px-2.5 py-1.5 text-xs font-mono text-destructive">
@@ -1713,45 +1677,6 @@ export default function App() {
                   </button>
                 </div>
               )}
-
-              {/* Primary Voice Controls: Large Hold-to-Talk + Tap-to-Ask Command Window */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                <button
-                  type="button"
-                  onPointerDown={voice.startPushToTalk}
-                  onPointerUp={voice.stopPushToTalk}
-                  onPointerCancel={voice.stopPushToTalk}
-                  onPointerLeave={() => voice.listenMode === 'ptt' && voice.stopPushToTalk()}
-                  disabled={isProcessing}
-                  className={`sm:col-span-2 flex h-20 sm:h-24 w-full select-none items-center justify-center gap-3 rounded-2xl bg-primary text-xl sm:text-2xl font-extrabold text-primary-foreground shadow-lg transition-transform active:scale-[0.98] disabled:opacity-60 ${
-                    voice.listenMode === 'ptt' ? 'sentra-listening ring-4 ring-primary/40' : 'hover:brightness-105'
-                  }`}
-                  aria-label="Hold to talk to SENTRA (or hold Spacebar)"
-                >
-                  <Mic className={`h-7 w-7 ${voice.listenMode === 'ptt' ? 'animate-bounce' : ''}`} />
-                  <span>
-                    {voice.listenMode === 'ptt'
-                      ? 'Release to Send…'
-                      : isProcessing
-                      ? 'Analyzing…'
-                      : 'Hold to Talk'}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={voice.activateCommandWindow}
-                  disabled={isProcessing}
-                  className={`flex min-h-[60px] sm:h-24 w-full items-center justify-center gap-2 rounded-2xl border px-4 text-sm sm:text-base font-bold transition-colors disabled:opacity-60 ${
-                    voice.listenMode === 'command'
-                      ? 'bg-accent text-accent-foreground border-accent ring-2 ring-accent/40'
-                      : 'bg-secondary text-foreground border-border hover:border-primary'
-                  }`}
-                >
-                  <Mic className="h-5 w-5 shrink-0" />
-                  <span>{voice.listenMode === 'command' ? 'Speak Query…' : 'Tap to Ask'}</span>
-                </button>
-              </div>
 
               {/* Continuous Watch Mode Toggle */}
               <div className="flex items-center justify-between gap-3 rounded-xl bg-card border border-border p-3.5">

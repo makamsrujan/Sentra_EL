@@ -65,6 +65,7 @@ export function useGeminiLiveVoice(options: LiveVoiceHookOptions) {
   const [assistantTranscript, setAssistantTranscript] = useState('');
 
   const wsRef = useRef<WebSocket | null>(null);
+  const connectionIdRef = useRef(0);
   const inputCtxRef = useRef<AudioContext | null>(null);
   const outputCtxRef = useRef<AudioContext | null>(null);
   const gainNodeRef = useRef<GainNode | null>(null);
@@ -158,6 +159,7 @@ export function useGeminiLiveVoice(options: LiveVoiceHookOptions) {
   }, []);
 
   const disconnect = useCallback(() => {
+    connectionIdRef.current += 1;
     if (videoTimerRef.current !== null) {
       window.clearInterval(videoTimerRef.current);
       videoTimerRef.current = null;
@@ -213,6 +215,7 @@ export function useGeminiLiveVoice(options: LiveVoiceHookOptions) {
   const connect = useCallback(async () => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) return;
     disconnect();
+    const connectionId = connectionIdRef.current;
     setStatus('connecting');
     setError(null);
     userTurnBufferRef.current = '';
@@ -235,6 +238,10 @@ export function useGeminiLiveVoice(options: LiveVoiceHookOptions) {
           noiseSuppression: true,
         },
       });
+      if (connectionId !== connectionIdRef.current) {
+        stream.getTracks().forEach(track => track.stop());
+        return;
+      }
       micStreamRef.current = stream;
 
       const inputCtx = new AudioContext({ sampleRate: 16000 });
@@ -348,6 +355,8 @@ export function useGeminiLiveVoice(options: LiveVoiceHookOptions) {
           }
           if (msg.type === 'closed') {
             disconnect();
+            setStatus('error');
+            setError(previous => previous || 'The voice service closed the connection. Please try again.');
           }
         } catch {}
       };
@@ -360,12 +369,15 @@ export function useGeminiLiveVoice(options: LiveVoiceHookOptions) {
       ws.onclose = () => {
         if (wsRef.current === ws) {
           disconnect();
+          setStatus('error');
+          setError(previous => previous || 'The voice connection ended unexpectedly. Please try again.');
         }
       };
     } catch (err: any) {
+      if (connectionId !== connectionIdRef.current) return;
+      disconnect();
       setStatus('error');
       setError(err?.message || 'Unable to start microphone or Gemini Live session.');
-      disconnect();
     }
   }, [disconnect, options.voiceName, schedulePcm24kChunk, stopPlaybackQueue]);
 

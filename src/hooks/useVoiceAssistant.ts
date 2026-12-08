@@ -191,7 +191,7 @@ export function classifySpeechError(
     return {
       type: 'service_not_allowed',
       message:
-        'Browser speech recognition service is disabled or restricted on this device. Use Hold to Talk or typed input if available.',
+        'Browser speech recognition is unavailable on this device. Use real-time conversation or typed input.',
       fatalForLoop: true,
     };
   }
@@ -249,11 +249,11 @@ export function getVoiceCompatibilityInfo(): VoiceCompatibilityInfo {
 
   let modeSummary = 'Speech recognition unavailable — use typed input';
   if (speechRecognitionSupported && isIOS) {
-    modeSummary = 'Hold-to-Talk supported (iOS Safari limits continuous wake loops)';
+    modeSummary = 'iOS Safari limits continuous wake listening';
   } else if (speechRecognitionSupported && isMobile) {
-    modeSummary = 'Foreground "Hey SENTRA" & Hold-to-Talk supported while app is open';
+    modeSummary = 'Foreground "Hey SENTRA" supported while app is open';
   } else if (speechRecognitionSupported) {
-    modeSummary = 'Foreground "Hey SENTRA" & Hold-to-Talk supported in active tab';
+    modeSummary = 'Foreground "Hey SENTRA" supported in active tab';
   }
 
   return {
@@ -731,7 +731,7 @@ export function useVoiceAssistant({
           if (rapidEmptyRestartsRef.current >= 10) {
             setVoiceErrorType('service_not_allowed');
             setVoiceError(
-              'Continuous foreground listening ended repeatedly on this browser. Use Hold to Talk or tap Restart Mic.'
+              'Continuous foreground listening ended repeatedly on this browser. Try real-time conversation or tap Restart Mic.'
             );
             onWakeWordEnabledChange(false);
             return;
