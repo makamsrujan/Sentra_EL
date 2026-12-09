@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { DeviceLiveState, PathSafetyStatus, SensorFusionSummary } from '../src/types/deviceProtocol';
 import type {
   AnalysisErrorCode,
@@ -27,7 +27,11 @@ export const SUPPORTED_MODELS = [
 // Default to gemini-3.8-flash with active gemini-4-hydrogen fallback.
 export const DEFAULT_PRIMARY_MODEL = 'gemini-3.8-flash';
 export const FALLBACK_MODEL = 'gemini-4-hydrogen';
-const GEMINI_TIMEOUT_MS = 9500;
+const GEMINI_TIMEOUT_MS = 20000;
+const lowThinkingConfig = (model: string) =>
+  model === 'gemini-3.6-flash' || model === 'gemini-3.8-flash'
+    ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+    : {};
 const BROWSER_FRAME_STALE_MS = Number(process.env.SENTRA_BROWSER_FRAME_STALE_MS || 20000);
 
 let lastWorkingModelState: string | null = null;
@@ -422,8 +426,8 @@ export async function runGeminiDiagnostic(): Promise<GeminiDiagnosticResult> {
       const response = await Promise.race([
         ai.models.generateContent({
           model: candidate,
-          contents: 'Reply with OK.',
-          config: { maxOutputTokens: 8 },
+          contents: 'Reply with exactly: SENTRA TEST SUCCESS',
+          config: { maxOutputTokens: 256, ...lowThinkingConfig(candidate) },
         }),
         new Promise<never>((_, reject) =>
           setTimeout(() => reject(new Error('TIMEOUT')), GEMINI_TIMEOUT_MS)
@@ -732,6 +736,7 @@ export async function runSentraAnalysis(params: {
               systemInstruction: SYSTEM_INSTRUCTION,
               responseMimeType: 'application/json',
               responseSchema: RESPONSE_SCHEMA as any,
+              ...lowThinkingConfig(model),
             },
           }),
           new Promise<never>((_, reject) =>
