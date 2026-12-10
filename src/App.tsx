@@ -1119,7 +1119,8 @@ export default function App() {
   structuredAnalysisRef.current = executeAnalysis;
   // Refresh structured perception independently of conversational audio.
   useEffect(() => {
-    if (liveVoice.status !== 'connected' || !isCameraReady) return;
+    if (liveVoice.status !== 'connected' && !['vision', 'finder', 'spatial'].includes(activeSection)) return;
+    if (!isCameraReady && settings.cameraSource !== 'esp32_camera') return;
     const refresh = () => {
       if (isProcessingRef.current) return;
       const goal = currentGoalRef.current;
@@ -1129,7 +1130,7 @@ export default function App() {
     refresh();
     const timer = setInterval(refresh, 12000);
     return () => clearInterval(timer);
-  }, [liveVoice.status, isCameraReady]);
+  }, [liveVoice.status, isCameraReady, activeSection, settings.cameraSource]);
 
   const handleToggleLiveVoice = useCallback(async () => {
     if (liveVoice.status === 'connected' || liveVoice.status === 'connecting') {
@@ -1453,6 +1454,37 @@ export default function App() {
 
         {/* Right Column: Active Section Content */}
         <div className="lg:col-span-7 space-y-3">
+          {(activeSection === 'vision' || activeSection === 'finder' || activeSection === 'spatial') && (
+            <section className="rounded-xl bg-card border border-border p-4 space-y-3" aria-label="Live observation summary">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-bold">Live observation & sensor readings</h2>
+                <button type="button" disabled={isProcessing} className="rounded-lg bg-primary text-primary-foreground px-3 py-2 text-xs font-bold disabled:opacity-50"
+                  onClick={() => { const goal = currentGoalRef.current; const finding = goal?.state === 'active' || goal?.state === 'need_observation'; void structuredAnalysisRef.current(finding ? 'find' : 'describe', '', finding ? goal?.targetObject : null, finding ? 'object_query' : 'scene_analysis', true); }}>
+                  {isProcessing ? 'Analyzing…' : 'Refresh observation'}
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <div>Wearable: <strong>{activeDevice?.connected ? 'Connected' : 'Disconnected'}</strong></div>
+                <div>Camera: <strong>{isCameraReady ? 'Ready' : 'Not confirmed ready'}</strong></div>
+                <div>Forward ToF: <strong>{activeDevice?.connected && activeDevice.sensors.forwardDistanceCm != null ? activeDevice.sensors.forwardDistanceCm + ' cm' : 'Unavailable'}</strong></div>
+                <div>Heading: <strong>{activeDevice?.connected && activeDevice.sensors.imu?.heading != null ? Math.round(activeDevice.sensors.imu.heading) + '°' : 'Unavailable'}</strong></div>
+                <div>Entities: <strong>{detectedObjects.length}</strong></div>
+                <div>Observation: <strong>{detectionTimestamp ? (detectionStale ? 'Last seen / stale' : 'Recent') : 'Not yet verified'}</strong></div>
+              </div>
+              <div className="text-xs space-y-1">
+                <h3 className="font-bold">Latest structured scene</h3>
+                <p className="text-muted-foreground">{sceneDescription}</p>
+                {detectedObjects.length > 0 && <p>{detectedObjects.map(obj => obj.label + ' (' + obj.clockPosition + ')').join(' · ')}</p>}
+              </div>
+              <div className="text-xs space-y-1 border-t border-border pt-2">
+                <h3 className="font-bold">Latest assistant response (not verified object detections)</h3>
+                <p className="whitespace-pre-wrap">{assistantResponse}</p>
+              </div>
+              {activeSection === 'finder' && <p className="text-xs">Search target: {currentGoal?.targetObject || 'No active search'} · {currentGoal?.state || 'Idle'}</p>}
+              {activeSection === 'spatial' && <p className="text-xs">Area: {currentRoom} · {landmarks.length} landmarks · {relationships.length} observed relationships</p>}
+              {lastAppError && <p className="text-xs text-muted-foreground break-words">Analysis status: {lastAppError}</p>}
+            </section>
+          )}
           {activeSection === 'assistant' && (
             <div className="space-y-3">
               {/* Clear Voice Assistant State & Hands-Free Status Bar */}
