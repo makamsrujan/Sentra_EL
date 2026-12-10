@@ -394,10 +394,8 @@ export function attachLiveVoiceWebSocket(params: {
         dev.lastSequence !== lastAlertSequence
       ) {
         lastAlertSequence = dev.lastSequence;
-        const msg = `[CRITICAL HARDWARE ALERT] Forward VL53L0X sensor measures obstruction at ${Math.round(
-          fusion.forwardDistanceCm ?? 0
-        )} cm ahead. Immediately caution the user.`;
-        session.sendRealtimeInput({ text: msg });
+        // Keep proximity events visible without injecting unsolicited speech turns.
+        // Live voice can still query hardware telemetry on demand.
         sendJson({
           type: 'hardware_event',
           event: 'PROXIMITY_CRITICAL',
