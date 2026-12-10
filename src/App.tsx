@@ -521,7 +521,8 @@ export default function App() {
       mode: SentraMode,
       query = '',
       goalTargetOverride?: string | null,
-      operationOverride?: SentraOperation
+      operationOverride?: SentraOperation,
+      silent = false
     ): Promise<boolean> => {
       if (isProcessingRef.current) return false;
       isProcessingRef.current = true;
@@ -533,7 +534,7 @@ export default function App() {
       const curMemories = memoriesRef.current;
       const curDevice = activeDeviceRef.current;
 
-      if (curSettings.audioFeedback) {
+      if (!silent && curSettings.audioFeedback) {
         playChime('capture');
       }
 
@@ -626,8 +627,10 @@ export default function App() {
             setRawPathStatus(data.pathStatus);
           }
 
-          setAssistantResponse(spoken);
-          speakText(spoken, curSettings.speechRate);
+          if (!silent) {
+            setAssistantResponse(spoken);
+            speakText(spoken, curSettings.speechRate);
+          }
           return false;
         }
 
@@ -638,7 +641,7 @@ export default function App() {
         const frameTs = data.frameTimestamp || snapshot.timestamp || Date.now();
         let spoken = data.spokenResponse || data.text || 'Observation complete.';
 
-        if (snapshot.dataUrl) {
+        if (snapshot.dataUrl || (curSettings.cameraSource === 'esp32_camera' && data.frameTimestamp)) {
           const stampedDetections: DetectedObject[] = (data.detectedObjects || []).map((obj) => ({
             ...obj,
             frameTimestamp: frameTs,
@@ -702,7 +705,7 @@ export default function App() {
           setReachGuidance(data.reachGuidance);
           if (curSettings.reachGuidanceEnabled && !data.hazard) {
             spoken = `${spoken} ${data.reachGuidance.handInstruction}`.trim();
-            if (curSettings.audioFeedback) playChime('found');
+            if (!silent && curSettings.audioFeedback) playChime('found');
           }
         } else {
           setReachGuidance(null);
@@ -792,7 +795,7 @@ export default function App() {
             );
 
             updateStats((s) => ({ ...s, findsDone: s.findsDone + 1 }));
-            if (curSettings.audioFeedback) playChime('found');
+            if (!silent && curSettings.audioFeedback) playChime('found');
 
             if (activeGoalTarget) {
               try {
@@ -881,9 +884,11 @@ export default function App() {
           historyRef.current = historyRef.current.slice(-20);
         }
 
-        setAssistantResponse(spoken);
-        if (audioOwnershipRef.current !== 'wearable' || !activeDeviceRef.current?.connected) {
-          speakText(spoken, curSettings.speechRate);
+        if (!silent) {
+          setAssistantResponse(spoken);
+          if (audioOwnershipRef.current !== 'wearable' || !activeDeviceRef.current?.connected) {
+            speakText(spoken, curSettings.speechRate);
+          }
         }
         return true;
       } catch (err: any) {
@@ -904,8 +909,10 @@ export default function App() {
           activeGoalTarget
         );
 
-        setAssistantResponse(localResult.text);
-        speakText(localResult.text, curSettings.speechRate);
+        if (!silent) {
+          setAssistantResponse(localResult.text);
+          speakText(localResult.text, curSettings.speechRate);
+        }
         return false;
       }
     },
@@ -914,7 +921,7 @@ export default function App() {
 
   // Handle incoming user voice or text query
   const handleUserQuery = useCallback(
-    async (queryText: string) => {
+    async (queryText: string, silent = false) => {
       const trimmed = queryText.trim();
       if (!trimmed) return;
       setSpokenTranscript(trimmed);
@@ -960,11 +967,11 @@ export default function App() {
         setCurrentGoal(newGoal);
         currentGoalRef.current = newGoal;
         updateStats((s) => ({ ...s, findsStarted: s.findsStarted + 1 }));
-        await executeAnalysis(intent.mode, trimmed, intent.goal, intent.operation);
+        await executeAnalysis(intent.mode, trimmed, intent.goal, intent.operation, silent);
         return;
       }
 
-      await executeAnalysis(intent.mode, trimmed, currentGoalRef.current?.targetObject, intent.operation);
+      await executeAnalysis(intent.mode, trimmed, currentGoalRef.current?.targetObject, intent.operation, silent);
     },
     [executeAnalysis, updateStats]
   );
@@ -1087,6 +1094,12 @@ export default function App() {
     onTurnComplete: ({ userTranscript, assistantTranscript }) => {
       if (userTranscript) setSpokenTranscript(userTranscript);
       setAssistantResponse(assistantTranscript);
+      if (userTranscript && isCameraReadyRef.current) {
+        const intent = parseVoiceIntent(userTranscript);
+        if ((intent.mode === 'find' || intent.mode === 'navigate') && intent.goal) {
+          void handleUserQuery(userTranscript, true);
+        }
+      }
       if (firebase.user) {
         firebase
           .logLiveConversationTurn({
@@ -1101,6 +1114,22 @@ export default function App() {
       }
     },
   });
+
+  const structuredAnalysisRef = useRef(executeAnalysis);
+  structuredAnalysisRef.current = executeAnalysis;
+  // Refresh structured perception independently of conversational audio.
+  useEffect(() => {
+    if (liveVoice.status !== 'connected' || !isCameraReady) return;
+    const refresh = () => {
+      if (isProcessingRef.current) return;
+      const goal = currentGoalRef.current;
+      const finding = goal?.state === 'active' || goal?.state === 'need_observation';
+      void structuredAnalysisRef.current(finding ? 'find' : 'describe', '', finding ? goal?.targetObject : null, finding ? 'object_query' : 'scene_analysis', true);
+    };
+    refresh();
+    const timer = setInterval(refresh, 12000);
+    return () => clearInterval(timer);
+  }, [liveVoice.status, isCameraReady]);
 
   const handleToggleLiveVoice = useCallback(async () => {
     if (liveVoice.status === 'connected' || liveVoice.status === 'connecting') {
