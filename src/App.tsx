@@ -339,9 +339,6 @@ export default function App() {
         timestamp: Date.now(),
       };
       setActiveHazard(hazard);
-      if (alert.sourceMode !== 'hardware' && settingsRef.current.audioFeedback) {
-        playChime('hazard');
-      }
       if (alert.sourceMode !== 'hardware' && (audioOwnershipRef.current !== 'wearable' || !activeDeviceRef.current?.connected)) {
         speakText(alert.description, settingsRef.current.speechRate);
       }
@@ -717,7 +714,6 @@ export default function App() {
         if (data.hazard && !hasActiveHardwareHazard) {
           setActiveHazard({ ...data.hazard, source: 'vision_ai', timestamp: Date.now() });
           spoken = `Caution: ${data.hazard.description} at ${data.hazard.clockPosition}.`;
-          if (curSettings.audioFeedback) playChime('hazard');
           updateStats((s) => ({ ...s, hazards: s.hazards + 1 }));
         } else if (!data.hazard && !hasActiveHardwareHazard) {
           setActiveHazard(null);
@@ -1394,7 +1390,7 @@ export default function App() {
             detectedObjects={detectedObjects}
             detectionTimestamp={detectionTimestamp}
             detectionStale={detectionStale}
-            hazard={activeHazard}
+            hazard={activeHazard?.source === 'sensor_hardware' ? null : activeHazard}
             activePerceptionPrompt={activePerceptionPrompt}
             onCameraActiveChange={setIsCameraReady}
           />
@@ -1811,7 +1807,7 @@ export default function App() {
                   <div className="flex items-center gap-2">
                     <AlertTriangle className="h-5 w-5 shrink-0" />
                     <span>
-                      Hazard ({activeHazard.source === 'sensor_hardware' ? 'Hardware ToF' : activeHazard.source === 'sensor_simulator' ? 'Simulator' : 'Vision'}): {activeHazard.description}
+                      Hazard ({activeHazard.source === 'sensor_simulator' ? 'Simulator' : 'Vision'}): {activeHazard.description}
                     </span>
                   </div>
                   <button
@@ -1873,7 +1869,7 @@ export default function App() {
               pathStatus={effectivePathStatus}
               detectionTimestamp={detectionTimestamp}
               detectionStale={detectionStale}
-              hazard={activeHazard}
+              hazard={activeHazard?.source === 'sensor_hardware' ? null : activeHazard}
               onSelectObject={(obj) => {
                 const msg = `${obj.label}, at your ${obj.clockPosition}, ${obj.relativeDistance.replace('_', ' ')}`;
                 speakText(msg, settings.speechRate);
