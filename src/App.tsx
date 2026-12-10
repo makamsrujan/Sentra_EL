@@ -339,10 +339,10 @@ export default function App() {
         timestamp: Date.now(),
       };
       setActiveHazard(hazard);
-      if (settingsRef.current.audioFeedback) {
+      if (alert.sourceMode !== 'hardware' && settingsRef.current.audioFeedback) {
         playChime('hazard');
       }
-      if (audioOwnershipRef.current !== 'wearable' || !activeDeviceRef.current?.connected) {
+      if (alert.sourceMode !== 'hardware' && (audioOwnershipRef.current !== 'wearable' || !activeDeviceRef.current?.connected)) {
         speakText(alert.description, settingsRef.current.speechRate);
       }
       updateStats((s) => ({ ...s, hazards: s.hazards + 1 }));
@@ -1806,7 +1806,7 @@ export default function App() {
               )}
 
               {/* Active Hazard Banner */}
-              {activeHazard && (
+              {activeHazard && activeHazard.source !== 'sensor_hardware' && (
                 <div className="rounded-xl bg-destructive/15 border border-destructive/60 p-3 flex items-center justify-between gap-2 text-sm font-bold text-destructive">
                   <div className="flex items-center gap-2">
                     <AlertTriangle className="h-5 w-5 shrink-0" />
