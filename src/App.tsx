@@ -973,6 +973,7 @@ export default function App() {
     ((action: 'pause' | 'resume' | 'cancel', reason?: string) => boolean) | null
   >(null);
   const latestBrowserFrameAtRef = useRef<number | null>(null);
+  const obstacleAlertLatchedRef = useRef(false);
   const liveVoiceWasConnectedRef = useRef(false);
   const hardwareWasConnectedRef = useRef(false);
   const isOnlineRef = useRef(isOnline);
@@ -1111,15 +1112,18 @@ export default function App() {
           frameTimestamp: null,
           allowDirectionalGuidance: false,
         });
-        const audioResult = isGuiding
-          ? priorityAudioRef.current?.dispatch({
-              text: `Stop! Obstacle ahead at ${distText}.`,
-              priority: 'emergency',
-              dedupeKey: 'live-proximity-critical',
-              playLocalChime: true,
-              now,
-            })
-          : undefined;
+        let audioResult;
+        if (isGuiding && !obstacleAlertLatchedRef.current) {
+          obstacleAlertLatchedRef.current = true;
+          audioResult = priorityAudioRef.current?.dispatch({
+            text: `Stop! Obstacle ahead at ${distText}.`,
+            priority: 'emergency',
+            dedupeKey: 'live-proximity-critical',
+            cooldownMs: 10000,
+            playLocalChime: true,
+            now,
+          });
+        }
         researchLogger.record({
           recordedAtMs: now,
           eventType: 'hazard_detected',
@@ -1259,13 +1263,15 @@ export default function App() {
         });
 
         if (fsEval.degraded && fsEval.announcement) {
-          const audioResult = priorityAudioRef.current?.dispatch({
-            text: fsEval.announcement,
-            priority: 'safety',
-            dedupeKey: `failsafe:${fsEval.activeFaults.join(',')}`,
-            cooldownMs: 15000,
-            now,
-          });
+          const audioResult = isNavigating
+            ? priorityAudioRef.current?.dispatch({
+                text: fsEval.announcement,
+                priority: 'safety',
+                dedupeKey: `failsafe:${fsEval.activeFaults.join(',')}`,
+                cooldownMs: 15000,
+                now,
+              })
+            : undefined;
           researchLogger.record({
             recordedAtMs: now,
             eventType: 'fail_safe_triggered',
@@ -1291,14 +1297,28 @@ export default function App() {
         setFailSafeStatus((prev) => (prev === null ? prev : null));
       }
 
+      const criticalClearThreshold = (dev?.runtimeConfig?.proximityCriticalCm ?? 45) + 15;
+      if (
+        !isNavigating ||
+        !fusion.deviceConnected ||
+        fusion.forwardStatus !== 'valid' ||
+        (fusion.forwardObstruction !== 'critical' &&
+          (fusion.forwardDistanceCm === null ||
+            fusion.forwardDistanceCm >= criticalClearThreshold))
+      ) {
+        obstacleAlertLatchedRef.current = false;
+      }
+
       // Local proximity warning fallback whenever active navigation loses Gemini Live while wearable telemetry + audio remain available
       if (
         isNavigating &&
         liveVoiceStatusRef.current !== 'connected' &&
         fusion.deviceConnected &&
         fusion.forwardStatus === 'valid' &&
-        fusion.forwardObstruction === 'critical'
+        fusion.forwardObstruction === 'critical' &&
+        !obstacleAlertLatchedRef.current
       ) {
+        obstacleAlertLatchedRef.current = true;
         const distText =
           fusion.forwardDistanceCm !== null
             ? `${Math.round(fusion.forwardDistanceCm)} centimeters`
@@ -1307,6 +1327,7 @@ export default function App() {
           text: `Stop! Obstacle ahead at ${distText}.`,
           priority: 'emergency',
           dedupeKey: 'local-proximity-critical',
+          cooldownMs: 10000,
           playLocalChime: true,
           now,
         });

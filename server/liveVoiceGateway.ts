@@ -231,7 +231,8 @@ export function attachLiveVoiceWebSocket(params: {
     let closed = false;
     let lastVideoSentAt = 0;
     let lastPushedWearableFrameAt = 0;
-    let lastAlertSequence = -1;
+    let criticalObstacleLatched = false;
+    let insufficientNoticeSent = false;
     let browserMemories: Array<{ label: string; note: string; room: string }> = [];
 
     const sendJson = (payload: Record<string, unknown>) => {
@@ -242,6 +243,12 @@ export function attachLiveVoiceWebSocket(params: {
 
     const navUnsubscribe = navEngine.subscribe((snap, transition) => {
       if (!transition) return;
+      if (snap.state === 'NAVIGATING' || snap.state === 'IDLE') {
+        insufficientNoticeSent = false;
+      }
+      if (snap.state === 'IDLE' || snap.state === 'ARRIVED') {
+        criticalObstacleLatched = false;
+      }
       const mappedEvent =
         transition.from === 'IDLE' && snap.state === 'REASSESSING'
           ? 'STARTED'
@@ -589,14 +596,24 @@ export function attachLiveVoiceWebSocket(params: {
         allowDirectionalGuidance: confidence.allowDirectionalGuidance,
       });
 
-      if (
-        dev?.connected &&
+      const isCriticalNow =
+        Boolean(dev?.connected) &&
         fusion.forwardStatus === 'valid' &&
-        fusion.forwardObstruction === 'critical' &&
-        dev.lastSequence != null &&
-        dev.lastSequence !== lastAlertSequence
+        fusion.forwardObstruction === 'critical';
+      const criticalClearThreshold = (dev?.runtimeConfig?.proximityCriticalCm ?? 45) + 15;
+      if (
+        !navSnap.destination ||
+        !dev?.connected ||
+        fusion.forwardStatus !== 'valid' ||
+        (!isCriticalNow &&
+          (fusion.forwardDistanceCm === null ||
+            fusion.forwardDistanceCm >= criticalClearThreshold))
       ) {
-        lastAlertSequence = dev.lastSequence;
+        criticalObstacleLatched = false;
+      }
+
+      if (navSnap.destination && isCriticalNow && !criticalObstacleLatched) {
+        criticalObstacleLatched = true;
         sendJson({
           type: 'hardware_event',
           event: 'PROXIMITY_CRITICAL',
@@ -604,23 +621,21 @@ export function attachLiveVoiceWebSocket(params: {
           deviceId: activeDeviceId,
           activeDestination: navSnap.destination,
         });
-        if (navSnap.destination) {
-          const distLabel =
-            fusion.forwardDistanceCm !== null ? `${Math.round(fusion.forwardDistanceCm)} cm` : 'close range';
-          session.sendClientContent({
-            turns: [
-              {
-                role: 'user',
-                parts: [
-                  {
-                    text: `[URGENT OBSTACLE STOP] Forward distance sensor detected an obstacle at ${distLabel} while guiding the user to "${navSnap.destination}". Immediately tell the user to stop, pause directional instructions, and reassess with a fresh camera frame before resuming.`,
-                  },
-                ],
-              },
-            ],
-            turnComplete: true,
-          });
-        }
+        const distLabel =
+          fusion.forwardDistanceCm !== null ? `${Math.round(fusion.forwardDistanceCm)} cm` : 'close range';
+        session.sendClientContent({
+          turns: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: `[URGENT OBSTACLE STOP] Forward distance sensor detected an obstacle at ${distLabel} while guiding the user to "${navSnap.destination}". Say "Stop!" once, briefly state the obstacle, and stay quiet until the obstacle clears and a fresh camera frame arrives.`,
+                },
+              ],
+            },
+          ],
+          turnComplete: true,
+        });
       }
 
       if (navSnap.destination) {
@@ -647,8 +662,10 @@ export function attachLiveVoiceWebSocket(params: {
         } else if (
           navSnap.state === 'REASSESSING' &&
           !confidence.allowDirectionalGuidance &&
-          now - lastInsufficientNoticeAt >= 8000
+          !insufficientNoticeSent &&
+          now - lastInsufficientNoticeAt >= 15000
         ) {
+          insufficientNoticeSent = true;
           lastInsufficientNoticeAt = now;
           const reasonSummary = confidence.reasons.join(' ') || 'Fresh clear visual information unavailable.';
           session.sendClientContent({
