@@ -56,6 +56,11 @@ import { FailSafeManager, type FailSafeEvaluation } from './utils/failSafeManage
 import { evaluatePerceptionConfidence } from './utils/confidencePerception';
 import { type CameraStreamStats } from './utils/cameraStreamOptimizer';
 import {
+  BatteryWarningTracker,
+  resolveBatteryStatus,
+  type BrowserBatterySnapshot,
+} from './utils/batteryMonitor';
+import {
   Mic,
   MicOff,
   Eye,
@@ -83,6 +88,10 @@ import {
   LogIn,
   LogOut,
   User as UserIcon,
+  Battery,
+  BatteryCharging,
+  BatteryLow,
+  BatteryWarning,
 } from 'lucide-react';
 
 const STATS_STORAGE_KEY = 'sentra.stats.v2';
@@ -1424,6 +1433,87 @@ export default function App() {
     [voice, liveVoice]
   );
 
+  const [browserBattery, setBrowserBattery] = useState<BrowserBatterySnapshot>({
+    supported: false,
+    levelPercent: null,
+    charging: null,
+  });
+  const batteryWarningTrackerRef = useRef<BatteryWarningTracker | null>(null);
+  if (!batteryWarningTrackerRef.current) {
+    batteryWarningTrackerRef.current = new BatteryWarningTracker();
+  }
+  const [batteryWarning, setBatteryWarning] = useState<{
+    severity: 'low' | 'critical';
+    message: string;
+  } | null>(null);
+
+  useEffect(() => {
+    const navAny = navigator as Navigator & {
+      getBattery?: () => Promise<{
+        level: number;
+        charging: boolean;
+        addEventListener: (type: string, listener: () => void) => void;
+        removeEventListener: (type: string, listener: () => void) => void;
+      }>;
+    };
+    if (typeof navigator === 'undefined' || typeof navAny.getBattery !== 'function') {
+      return;
+    }
+    let mounted = true;
+    let batteryManager: Awaited<ReturnType<NonNullable<typeof navAny.getBattery>>> | null = null;
+    const syncBattery = () => {
+      if (!mounted || !batteryManager) return;
+      setBrowserBattery({
+        supported: true,
+        levelPercent: Math.round(batteryManager.level * 100),
+        charging: Boolean(batteryManager.charging),
+      });
+    };
+    navAny
+      .getBattery()
+      .then((bm) => {
+        if (!mounted) return;
+        batteryManager = bm;
+        syncBattery();
+        bm.addEventListener('levelchange', syncBattery);
+        bm.addEventListener('chargingchange', syncBattery);
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+      if (batteryManager) {
+        batteryManager.removeEventListener('levelchange', syncBattery);
+        batteryManager.removeEventListener('chargingchange', syncBattery);
+      }
+    };
+  }, []);
+
+  const batteryStatus = useMemo(
+    () => resolveBatteryStatus(activeDevice, browserBattery),
+    [activeDevice, browserBattery]
+  );
+
+  useEffect(() => {
+    const tracker = batteryWarningTrackerRef.current;
+    if (!tracker) return;
+    const res = tracker.evaluateWarning(batteryStatus);
+    if (res.shouldWarn && res.severity && res.message) {
+      setBatteryWarning({ severity: res.severity, message: res.message });
+      priorityAudioRef.current?.dispatch({
+        text: res.message,
+        priority: res.severity === 'critical' ? 'emergency' : 'safety',
+        dedupeKey: `battery-warning-${res.severity}`,
+        cooldownMs: 120000,
+        playLocalChime: res.severity === 'critical',
+      });
+    } else if (
+      batteryStatus.alertLevel === 'normal' ||
+      batteryStatus.alertLevel === 'charging'
+    ) {
+      setBatteryWarning(null);
+    }
+  }, [batteryStatus]);
+
   // Derived header device status badge (strictly separated)
   const wearableBadge = !activeDevice || !activeDevice.connected
     ? {
@@ -1541,6 +1631,61 @@ export default function App() {
             <span className="xs:hidden">{wearableBadge.label === 'No Hardware' ? 'No HW' : wearableBadge.label}</span>
           </span>
 
+          {/* Power Bank / Battery Life Percentage Indicator */}
+          {(() => {
+            const BattIcon = batteryStatus.charging
+              ? BatteryCharging
+              : batteryStatus.alertLevel === 'critical'
+              ? BatteryWarning
+              : batteryStatus.alertLevel === 'low'
+              ? BatteryLow
+              : Battery;
+            const battClasses =
+              batteryStatus.alertLevel === 'critical'
+                ? 'bg-destructive/15 text-destructive border-destructive/60 animate-pulse'
+                : batteryStatus.alertLevel === 'low'
+                ? 'bg-amber-500/15 text-amber-300 border-amber-500/60'
+                : batteryStatus.alertLevel === 'charging'
+                ? 'bg-success/15 text-success border-success/40'
+                : 'bg-secondary text-foreground border-border hover:border-primary';
+            const pct = batteryStatus.percent;
+            const segments = [15, 40, 65, 85];
+            return (
+              <button
+                type="button"
+                onClick={() => setActiveSection('device')}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1.5 transition-colors ${battClasses}`}
+                title={batteryStatus.detail}
+                aria-label={batteryStatus.detail}
+              >
+                <BattIcon className="h-3.5 w-3.5 shrink-0" />
+                {pct !== null && (
+                  <span className="inline-flex items-end gap-0.5 h-2.5" aria-hidden="true">
+                    {segments.map((thresh) => {
+                      const lit = pct >= thresh;
+                      const barColor = !lit
+                        ? 'bg-muted-foreground/25'
+                        : batteryStatus.alertLevel === 'critical'
+                        ? 'bg-destructive'
+                        : batteryStatus.alertLevel === 'low'
+                        ? 'bg-amber-400'
+                        : batteryStatus.alertLevel === 'charging'
+                        ? 'bg-success'
+                        : 'bg-primary';
+                      return (
+                        <span
+                          key={thresh}
+                          className={`w-1 h-2.5 rounded-[1px] ${barColor}`}
+                        />
+                      );
+                    })}
+                  </span>
+                )}
+                <span className="tabular-nums">{batteryStatus.label}</span>
+              </button>
+            );
+          })()}
+
           {/* Clear AI Visual Analysis Status Badge */}
           <span
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1.5 ${
@@ -1609,6 +1754,30 @@ export default function App() {
       </header>
 
       <OfflineIndicator />
+
+      {batteryWarning && (
+        <div
+          role="alert"
+          className={`rounded-xl border px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs sm:text-sm font-bold ${
+            batteryWarning.severity === 'critical'
+              ? 'bg-destructive/15 border-destructive/60 text-destructive'
+              : 'bg-amber-500/15 border-amber-500/60 text-amber-300'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            <BatteryWarning className="h-4 w-4 shrink-0" />
+            <span>{batteryWarning.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setBatteryWarning(null)}
+            aria-label="Dismiss battery warning"
+            className="rounded-lg p-1 opacity-80 hover:opacity-100"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
 
       {/* Desktop Navigation Clearly Separating AI Assistant vs Wearable Companion */}
       <nav
