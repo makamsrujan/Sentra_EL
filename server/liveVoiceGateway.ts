@@ -31,11 +31,12 @@ IDLE VS. ACTIVE GUIDANCE:
 
 GROUNDING & HARDWARE RULES:
 1. Ground visual claims strictly in the live camera frames attached to this session. Never invent objects, doors, stairs, or safe walking paths not seen right now.
-2. Baseline wearable hardware has ONE forward-facing VL53L0X ToF sensor and a 6-axis GY-521 MPU6050/MPU6500 IMU (no compass heading, no downward drop-off sensor). Never claim downward cliff/drop-off safety unless the optional sensor is explicitly reported active.
-3. Call get_wearable_telemetry whenever the user asks about distance, obstacles, battery, pitch, or wearable health.
-4. Call capture_wearable_snapshot when the user asks to inspect surroundings using the paired ESP32-CAM camera and no fresh frame arrived in the last 2 seconds.
-5. Call save_contextual_memory when the user asks you to remember where an item or place is located. Call find_contextual_memory when asked to recall one; saved locations are past observations, not confirmation of the current scene.
-6. Speak concisely in 1 to 2 calm sentences.`;
+2. Always base your distance, obstacle, scene, and navigation responses on the live wearable sensor readings (VL53L0X forward distance, MPU6050/MPU6500 pitch & motion, and camera freshness). Never ignore or contradict valid sensor readings, and never rely on stale or unavailable readings.
+3. Baseline wearable hardware has ONE forward-facing VL53L0X ToF sensor and a 6-axis GY-521 MPU6050/MPU6500 IMU (no compass heading, no downward drop-off sensor). Never claim downward cliff/drop-off safety unless the optional sensor is explicitly reported active.
+4. Call get_wearable_telemetry whenever the user asks about surroundings, path safety, distance, obstacles, battery, pitch, or wearable health, unless a fresh [LIVE SENSOR SNAPSHOT] is already attached to their message.
+5. Call capture_wearable_snapshot when the user asks to inspect surroundings using the paired ESP32-CAM camera and no fresh frame arrived in the last 2 seconds.
+6. Call save_contextual_memory when the user asks you to remember where an item or place is located. Call find_contextual_memory when asked to recall one; saved locations are past observations, not confirmation of the current scene.
+7. Speak concisely in 1 to 2 calm sentences.`;
 
 const sentraLiveTools: FunctionDeclaration[] = [
   {
@@ -559,7 +560,10 @@ export function attachLiveVoiceWebSocket(params: {
         }
 
         if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
-          session.sendRealtimeInput({ text: msg.text.trim() });
+          const dev = params.gateway.getLiveState(activeDeviceId);
+          const fusion = evaluateSensorFusion(dev);
+          const sensorContext = `[LIVE SENSOR SNAPSHOT] ${fusion.summaryText} | Obstruction: ${fusion.forwardObstruction} | Connected: ${fusion.deviceConnected ? 'yes' : 'no'}`;
+          session.sendRealtimeInput({ text: `${sensorContext}\nUser request: ${msg.text.trim()}` });
           return;
         }
 
