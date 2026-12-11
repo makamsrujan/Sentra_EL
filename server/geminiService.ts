@@ -306,8 +306,8 @@ function buildTruthfulDegradedResponse(params: {
     spoken = `Configured Gemini model is invalid or unavailable: ${errorMessage}`;
   } else if (errorCode === 'QUOTA_EXHAUSTED') {
     spoken = hasFreshImage
-      ? 'The camera is active, but Gemini AI quota has been reached. No visual confirmation can be provided right now.'
-      : 'Gemini AI quota has been reached. No current analysis is available.';
+      ? 'The camera is active, but Gemini returned a usage or rate limit. Please try again later.'
+      : 'Gemini returned a usage or rate limit. Please try again later.';
   } else if (errorCode === 'PERMISSION_DENIED') {
     spoken = 'Gemini API authentication failed on the server. Verify GEMINI_API_KEY and model access.';
   } else {
@@ -352,7 +352,7 @@ function classifyGeminiError(err: any): { code: AnalysisErrorCode; message: stri
     return { code: 'TIMEOUT', message: 'Gemini analysis timed out.', retryable: true };
   }
   if (status === 429 || msg.includes('RESOURCE_EXHAUSTED') || lower.includes('quota')) {
-    return { code: 'QUOTA_EXHAUSTED', message: 'Gemini API quota exhausted (429).', retryable: false };
+    return { code: 'QUOTA_EXHAUSTED', message: 'Gemini returned a quota or rate limit error (429). Check usage and billing, or try again later.', retryable: false };
   }
   if (status === 403 || status === 401 || msg.includes('PERMISSION_DENIED') || lower.includes('api key')) {
     return { code: 'PERMISSION_DENIED', message: 'Gemini API authentication failed (403/401).', retryable: false };
@@ -458,7 +458,7 @@ export async function runGeminiDiagnostic(): Promise<GeminiDiagnosticResult> {
       const classified = classifyGeminiError(err);
       if (i === 0) {
         primaryFailure = { code: classified.code, message: classified.message };
-        if (classified.code === 'PERMISSION_DENIED') {
+        if (classified.code === 'PERMISSION_DENIED' || classified.code === 'QUOTA_EXHAUSTED') {
           break;
         }
       } else {
@@ -801,7 +801,7 @@ export async function runSentraAnalysis(params: {
       }
     }
 
-    if (lastError.code === 'PERMISSION_DENIED') break;
+    if (lastError.code === 'PERMISSION_DENIED' || lastError.code === 'QUOTA_EXHAUSTED') break;
   }
 
   const degraded = buildTruthfulDegradedResponse({

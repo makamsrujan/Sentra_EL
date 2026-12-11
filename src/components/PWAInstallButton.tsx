@@ -95,7 +95,7 @@ export const OfflineIndicator: React.FC = () => {
     >
       <WifiOff className="h-4 w-4 text-amber-400 shrink-0" />
       <span>
-        Offline Mode — Static app shell active. Gemini AI Visual Analysis is unavailable; Local Analysis only provides basic optical heuristics.
+        Offline — AI visual analysis requires an internet connection.
       </span>
     </div>
   );

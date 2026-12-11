@@ -407,7 +407,7 @@ export function attachLiveVoiceWebSocket(params: {
           latest.frame &&
           !latest.stale &&
           latest.frame.receivedAt > lastPushedWearableFrameAt &&
-          now - lastVideoSentAt >= 1000
+          now - lastVideoSentAt >= 3000
         ) {
           lastPushedWearableFrameAt = latest.frame.receivedAt;
           lastVideoSentAt = now;
@@ -449,7 +449,7 @@ export function attachLiveVoiceWebSocket(params: {
         if (msg.type === 'video' && typeof msg.data === 'string' && msg.data.length > 0) {
           const now = Date.now();
           // Enforce <= 1 FPS video input rate rule per Live API guidelines
-          if (now - lastVideoSentAt >= 950) {
+          if (now - lastVideoSentAt >= 2900) {
             lastVideoSentAt = now;
             session.sendRealtimeInput({
               video: { data: msg.data, mimeType: 'image/jpeg' },

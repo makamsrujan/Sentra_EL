@@ -36,7 +36,6 @@ import {
   stopSpeaking,
   subscribeSpeakingState,
 } from './utils/audio';
-import { analyzeLocalScene } from './utils/localVision';
 import { useDeviceTelemetry } from './hooks/useDeviceTelemetry';
 import { useVoiceAssistant, VoiceAssistantState } from './hooks/useVoiceAssistant';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
@@ -171,7 +170,6 @@ export default function App() {
   const [currentRoom, setCurrentRoom] = useState<string>('Current Area');
 
   // Offline/degraded vision indicator
-  const [isLocalAssistActive, setIsLocalAssistActive] = useState(false);
 
   // Inline inputs (never window.prompt)
   const [typedQuery, setTypedQuery] = useState('');
@@ -568,30 +566,11 @@ export default function App() {
         }));
 
         if (data.status !== 'ok' || data.errorCode) {
-          setIsLocalAssistActive(Boolean(data.errorCode && data.errorCode !== 'NO_FRESH_IMAGE'));
           if (data.errorMessage) {
             setLastAppError(`${data.errorCode || 'ANALYSIS_ERROR'}: ${data.errorMessage}`);
           }
 
-          let spoken = data.spokenResponse || data.text || 'Unable to analyze scene right now.';
-          // Only invoke optical local heuristics when Gemini API is unavailable/exhausted AND a camera stream exists
-          if (
-            (data.errorCode === 'MISSING_API_KEY' ||
-              data.errorCode === 'QUOTA_EXHAUSTED' ||
-              data.errorCode === 'UPSTREAM_ERROR' ||
-              data.errorCode === 'TIMEOUT') &&
-            cameraRef.current?.getVideoElement()
-          ) {
-            const localFallback = analyzeLocalScene(
-              cameraRef.current.getVideoElement(),
-              heading,
-              curMemories,
-              mode,
-              query,
-              activeGoalTarget
-            );
-            spoken = `${spoken} ${localFallback.text}`.trim();
-          }
+          const spoken = data.spokenResponse || data.text || 'Unable to analyze scene right now.';
 
           if (data.pathStatus) {
             setRawPathStatus(data.pathStatus);
@@ -605,7 +584,6 @@ export default function App() {
         }
 
         // Successful Gemini analysis
-        setIsLocalAssistActive(false);
         setLastAppError(null);
 
         const frameTs = data.frameTimestamp || snapshot.timestamp || Date.now();
@@ -866,21 +844,11 @@ export default function App() {
         if (err?.name === 'AbortError') {
           return false;
         }
-        setIsLocalAssistActive(true);
         setLastAppError(`Analysis request error: ${err?.message || 'Network failure'}`);
-
-        const localResult = analyzeLocalScene(
-          cameraRef.current?.getVideoElement() || null,
-          heading,
-          curMemories,
-          mode,
-          query,
-          activeGoalTarget
-        );
-
         if (!silent) {
-          setAssistantResponse(localResult.text);
-          speakText(localResult.text, curSettings.speechRate);
+          const message = 'AI visual analysis could not connect. Please try again later.';
+          setAssistantResponse(message);
+          speakText(message, curSettings.speechRate);
         }
         return false;
       }
@@ -1010,6 +978,7 @@ export default function App() {
     const text = transcript.trim();
     if (!text || /\b(stop|cancel|never mind|be quiet)\b/i.test(text)) return;
     const intent = parseVoiceIntent(text);
+    if (intent.operation !== 'scene_analysis' && intent.operation !== 'object_query') return;
     if (intent.goal && (intent.mode === 'find' || intent.mode === 'navigate')) {
       void handleUserQuery(text, true);
     } else {
@@ -1168,23 +1137,19 @@ export default function App() {
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1.5 ${
               !isOnline
                 ? 'bg-amber-500/15 text-amber-300 border-amber-500/50'
-                : isLocalAssistActive
-                ? 'bg-primary/15 text-primary border-primary/40'
                 : 'bg-secondary text-foreground border-border'
             }`}
           >
             {!isOnline ? (
               <WifiOff className="h-3.5 w-3.5 text-amber-400" />
-            ) : isLocalAssistActive ? (
-              <Cpu className="h-3.5 w-3.5" />
             ) : (
               <Sparkles className="h-3.5 w-3.5 text-primary" />
             )}
             <span>
               {!isOnline
                 ? 'Offline'
-                : isLocalAssistActive
-                ? 'Local Analysis'
+                : lastAppError
+                ? 'AI unavailable'
                 : 'AI Visual Analysis'}
             </span>
           </span>
@@ -1459,7 +1424,7 @@ export default function App() {
                 <p className="text-[11px] text-muted-foreground">
                   {settings.wakeWordEnabled
                     ? 'Say "Hey SENTRA" followed by your question while this tab is open. Say "Stop" or "Be quiet" to interrupt.'
-                    : 'Camera preview stays on your device. Gemini AI analyzes a snapshot only when you ask a visual question or enable Watch.'}
+                    : 'Camera preview stays on your device. Gemini AI analyzes a snapshot only when you ask a visual question.'}
                 </p>
               </div>
 

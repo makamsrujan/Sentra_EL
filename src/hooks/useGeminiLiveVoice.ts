@@ -292,7 +292,7 @@ export function useGeminiLiveVoice(options: LiveVoiceHookOptions) {
               }
             }
           } catch {}
-        }, 1000);
+        }, 3000);
       };
 
       ws.onmessage = (event) => {
