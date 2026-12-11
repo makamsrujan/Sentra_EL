@@ -5,9 +5,6 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CameraView, CameraViewHandle } from './components/CameraView';
-import { LiveVisionView } from './components/LiveVisionView';
-import { ObjectFinderView } from './components/ObjectFinderView';
-import { SpatialWorldView } from './components/SpatialWorldView';
 import { ContextualMemoryView } from './components/ContextualMemoryView';
 import { DeviceStatusView } from './components/DeviceStatusView';
 import { SettingsDiagnosticsView } from './components/SettingsDiagnosticsView';
@@ -328,7 +325,6 @@ export default function App() {
     } catch {}
   }, []);
 
-  const observeLiveTurnRef = useRef<(transcript: string) => void>(() => {});
   const handleWearableVoiceTurn = useCallback((turn: any) => {
     if (turn.transcript) {
       setSpokenTranscript(turn.transcript);
@@ -336,7 +332,6 @@ export default function App() {
     if (turn.spokenResponse) {
       setAssistantResponse(turn.spokenResponse);
     }
-    if (turn.status === 'completed' && turn.transcript) observeLiveTurnRef.current(turn.transcript);
   }, []);
 
   const handleWearableGoalUpdate = useCallback((update: { deviceId: string; goal: GoalTask | null }) => {
@@ -955,7 +950,6 @@ export default function App() {
     onTurnComplete: ({ userTranscript, assistantTranscript }) => {
       if (userTranscript) setSpokenTranscript(userTranscript);
       setAssistantResponse(assistantTranscript);
-      if (userTranscript) observeLiveTurnRef.current(userTranscript);
       if (firebase.user) {
         firebase
           .logLiveConversationTurn({
@@ -970,21 +964,6 @@ export default function App() {
       }
     },
   });
-
-  const structuredAnalysisRef = useRef(executeAnalysis);
-  structuredAnalysisRef.current = executeAnalysis;
-  // Analyze a fresh snapshot after each completed conversation, without extra speech.
-  observeLiveTurnRef.current = (transcript) => {
-    const text = transcript.trim();
-    if (!text || /\b(stop|cancel|never mind|be quiet)\b/i.test(text)) return;
-    const intent = parseVoiceIntent(text);
-    if (intent.operation !== 'scene_analysis' && intent.operation !== 'object_query') return;
-    if (intent.goal && (intent.mode === 'find' || intent.mode === 'navigate')) {
-      void handleUserQuery(text, true);
-    } else {
-      void structuredAnalysisRef.current('describe', text, null, 'scene_analysis', true);
-    }
-  };
 
   const handleToggleLiveVoice = useCallback(async () => {
     if (liveVoice.status === 'connected' || liveVoice.status === 'connecting') {
@@ -1084,9 +1063,6 @@ export default function App() {
     Icon: React.ComponentType<{ className?: string }>;
   }> = [
     { id: 'assistant', label: 'Assistant', mobileLabel: 'Assistant', Icon: Mic },
-    { id: 'vision', label: `Live Vision (${detectedObjects.length})`, mobileLabel: 'Vision', Icon: Eye },
-    { id: 'finder', label: 'Object Finder', mobileLabel: 'Finder', Icon: Crosshair },
-    { id: 'spatial', label: 'Spatial Awareness', mobileLabel: 'Spatial', Icon: Compass },
     { id: 'memory', label: `Contextual Memory (${memories.length})`, mobileLabel: 'Memory', Icon: Bookmark },
   ];
 
@@ -1107,7 +1083,7 @@ export default function App() {
   };
 
   const showCameraOnMobile =
-    activeSection === 'assistant' || activeSection === 'vision' || activeSection === 'finder';
+    activeSection === 'assistant';
 
   return (
     <main className="mx-auto flex min-h-screen max-w-6xl flex-col gap-3 sm:gap-4 px-3.5 sm:px-5 safe-top pb-24 md:pb-6 text-foreground selection:bg-primary/20">
@@ -1304,37 +1280,6 @@ export default function App() {
 
         {/* Right Column: Active Section Content */}
         <div className="lg:col-span-7 space-y-3">
-          {(activeSection === 'vision' || activeSection === 'finder' || activeSection === 'spatial') && (
-            <section className="rounded-xl bg-card border border-border p-4 space-y-3" aria-label="Live observation summary">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-sm font-bold">Live observation & sensor readings</h2>
-                <button type="button" disabled={isProcessing} className="rounded-lg bg-primary text-primary-foreground px-3 py-2 text-xs font-bold disabled:opacity-50"
-                  onClick={() => { const goal = currentGoalRef.current; const finding = goal?.state === 'active' || goal?.state === 'need_observation'; void structuredAnalysisRef.current(finding ? 'find' : 'describe', '', finding ? goal?.targetObject : null, finding ? 'object_query' : 'scene_analysis', true); }}>
-                  {isProcessing ? 'Analyzing…' : 'Refresh observation'}
-                </button>
-              </div>
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                <div>Wearable: <strong>{activeDevice?.connected ? 'Connected' : 'Disconnected'}</strong></div>
-                <div>Camera: <strong>{isCameraReady ? 'Ready' : 'Not confirmed ready'}</strong></div>
-                <div>Forward ToF: <strong>{activeDevice?.connected && activeDevice.sensors.forwardDistanceCm != null ? activeDevice.sensors.forwardDistanceCm + ' cm' : 'Unavailable'}</strong></div>
-                <div>Heading: <strong>{activeDevice?.connected && activeDevice.sensors.imu?.heading != null ? Math.round(activeDevice.sensors.imu.heading) + '°' : 'Unavailable'}</strong></div>
-                <div>Entities: <strong>{detectedObjects.length}</strong></div>
-                <div>Observation: <strong>{detectionTimestamp ? (detectionStale ? 'Last seen / stale' : 'Recent') : 'Not yet verified'}</strong></div>
-              </div>
-              <div className="text-xs space-y-1">
-                <h3 className="font-bold">Latest structured scene</h3>
-                <p className="text-muted-foreground">{sceneDescription}</p>
-                {detectedObjects.length > 0 && <p>{detectedObjects.map(obj => obj.label + ' (' + obj.clockPosition + ')').join(' · ')}</p>}
-              </div>
-              <div className="text-xs space-y-1 border-t border-border pt-2">
-                <h3 className="font-bold">Latest assistant response (not verified object detections)</h3>
-                <p className="whitespace-pre-wrap">{assistantResponse}</p>
-              </div>
-              {activeSection === 'finder' && <p className="text-xs">Search target: {currentGoal?.targetObject || 'No active search'} · {currentGoal?.state || 'Idle'}</p>}
-              {activeSection === 'spatial' && <p className="text-xs">Area: {currentRoom} · {landmarks.length} landmarks · {relationships.length} observed relationships</p>}
-              {lastAppError && <p className="text-xs text-muted-foreground break-words">Analysis status: {lastAppError}</p>}
-            </section>
-          )}
           {activeSection === 'assistant' && (
             <div className="space-y-3">
               {/* Clear Voice Assistant State & Hands-Free Status Bar */}
@@ -1731,45 +1676,6 @@ export default function App() {
             </div>
           )}
 
-          {activeSection === 'vision' && (
-            <LiveVisionView
-              detectedObjects={detectedObjects}
-              sceneDescription={sceneDescription}
-              pathStatus={effectivePathStatus}
-              detectionTimestamp={detectionTimestamp}
-              detectionStale={detectionStale}
-              hazard={activeHazard?.source === 'sensor_hardware' ? null : activeHazard}
-              onSelectObject={(obj) => {
-                const msg = `${obj.label}, at your ${obj.clockPosition}, ${obj.relativeDistance.replace('_', ' ')}`;
-                speakText(msg, settings.speechRate);
-                setAssistantResponse(msg);
-              }}
-            />
-          )}
-
-          {activeSection === 'finder' && (
-            <ObjectFinderView
-              currentGoal={currentGoal}
-              onStartSearch={(target) => {
-                handleUserQuery(`Find ${target}`);
-              }}
-              onCancelSearch={() => setCurrentGoal(null)}
-              activePerceptionPrompt={activePerceptionPrompt}
-              detectedObjects={detectedObjects}
-              isSearching={isProcessing}
-            />
-          )}
-
-          {activeSection === 'spatial' && (
-            <SpatialWorldView
-              heading={cameraRef.current?.heading ?? activeDevice?.sensors.imu?.heading ?? null}
-              landmarks={landmarks}
-              relationships={relationships}
-              detectedObjects={detectedObjects}
-              currentRoom={currentRoom}
-            />
-          )}
-
           {activeSection === 'memory' && (
             <ContextualMemoryView
               memories={memories}
@@ -1781,7 +1687,7 @@ export default function App() {
               }
               onFindMemoryTarget={(label) => {
                 handleUserQuery(`Find ${label}`);
-                setActiveSection('finder');
+                setActiveSection('assistant');
               }}
             />
           )}
@@ -1865,7 +1771,6 @@ export default function App() {
             </div>
             {(
               [
-                { id: 'spatial', label: 'Spatial Awareness (Landmarks & Map)', Icon: Compass, group: 'AI Assistant' },
                 { id: 'memory', label: `Contextual Memory (${memories.length})`, Icon: Bookmark, group: 'AI Assistant' },
                 { id: 'settings', label: 'Settings & Diagnostics', Icon: Sliders, group: 'Wearable & App' },
               ] as const
@@ -1899,12 +1804,10 @@ export default function App() {
         aria-label="Mobile Navigation"
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 safe-bottom-nav bg-card/95 backdrop-blur-md border-t border-border px-2 pt-1.5"
       >
-        <div className="grid grid-cols-5 gap-1 max-w-lg mx-auto">
+        <div className="grid grid-cols-3 gap-1 max-w-lg mx-auto">
           {(
             [
               { id: 'assistant', label: 'Assistant', Icon: Mic },
-              { id: 'vision', label: 'Vision', Icon: Eye },
-              { id: 'finder', label: 'Finder', Icon: Crosshair },
               { id: 'device', label: 'Wearable', Icon: Cpu },
             ] as const
           ).map(({ id, label, Icon }) => {
@@ -1932,7 +1835,6 @@ export default function App() {
             onClick={() => setShowMobileMoreMenu((v) => !v)}
             className={`flex min-h-[52px] flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1 text-[11px] font-bold transition-colors ${
               showMobileMoreMenu ||
-              activeSection === 'spatial' ||
               activeSection === 'memory' ||
               activeSection === 'settings'
                 ? 'bg-accent text-accent-foreground'

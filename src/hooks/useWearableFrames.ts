@@ -88,41 +88,60 @@ export function useWearableFrames({
     if (!enabled) return;
 
     const connect = async () => {
+      let streamActive = true;
       try {
         const response = await fetch(`/api/device/frame/stream?deviceId=${encodeURIComponent(deviceId)}`, {
           signal: controller.signal, cache: 'no-store',
         });
         if (!response.ok || !response.body) throw new Error('Camera stream unavailable');
+        // Continue reading while decoding and retain only the newest pending frame.
+        // Otherwise slow image decoding can build up seconds of obsolete frames.
+        let pending: Awaited<ReturnType<ReturnType<typeof readCameraStream>['next']>>['value'] | null = null;
+        let decoding = false;
+        const displayNewest = async () => {
+          if (decoding) return;
+          decoding = true;
+          try {
+            while (pending && streamActive && !controller.signal.aborted) {
+              const frame = pending;
+              pending = null;
+              const url = URL.createObjectURL(frame.blob);
+              try {
+                const size = await verifyImageUrlDecodes(url);
+                if (controller.signal.aborted || !streamActive) {
+                  URL.revokeObjectURL(url);
+                  continue;
+                }
+                const old = objectUrlRef.current;
+                objectUrlRef.current = url;
+                latestBlobRef.current = frame.blob;
+                setDimensions(size);
+                setImageUrl(url);
+                setSequence(frame.sequence);
+                setLastReceivedTimestamp(frame.timestamp);
+                const age = Math.max(0, Date.now() - frame.timestamp);
+                setFrameAgeMs(age);
+                setIsStale(age > 5000);
+                setConnectionStatus(deviceId.startsWith('SIM-') ? 'simulator' : 'hardware');
+                setErrorMessage(null);
+                if (old) URL.revokeObjectURL(old);
+              } catch {
+                URL.revokeObjectURL(url);
+              }
+            }
+          } finally {
+            decoding = false;
+          }
+        };
         for await (const frame of readCameraStream(response.body)) {
           if (controller.signal.aborted) break;
-          const url = URL.createObjectURL(frame.blob);
-          try {
-            const size = await verifyImageUrlDecodes(url);
-            if (controller.signal.aborted) {
-              URL.revokeObjectURL(url);
-              break;
-            }
-            const old = objectUrlRef.current;
-            objectUrlRef.current = url;
-            latestBlobRef.current = frame.blob;
-            setDimensions(size);
-            setImageUrl(url);
-            setSequence(frame.sequence);
-            setLastReceivedTimestamp(frame.timestamp);
-            const age = Math.max(0, Date.now() - frame.timestamp);
-            setFrameAgeMs(age);
-            setIsStale(age > 5000);
-            setConnectionStatus(deviceId.startsWith('SIM-') ? 'simulator' : 'hardware');
-            setErrorMessage(null);
-            if (old) URL.revokeObjectURL(old);
-          } catch (error) {
-            URL.revokeObjectURL(url);
-            throw error;
-          }
+          pending = frame;
+          void displayNewest();
         }
       } catch (error) {
         if (!controller.signal.aborted) setErrorMessage(error instanceof Error ? error.message : 'Camera stream interrupted');
       } finally {
+        streamActive = false;
         if (!controller.signal.aborted) {
           setIsStale(true);
           setConnectionStatus('disconnected');
