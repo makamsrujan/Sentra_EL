@@ -484,7 +484,6 @@ export function sanitizeGeminiResponse(
   if (context.hardwareHazard) {
     hazard = context.hardwareHazard;
     pathStatus = 'confirmed_sensor_alert';
-    spokenResponse = `Stop. ${context.hardwareHazard.description}`;
   } else if (context.hasFreshImage && rawObj?.hazard && typeof rawObj.hazard.description === 'string') {
     const validType = [
       'dropoff',

@@ -289,9 +289,7 @@ function buildTruthfulDegradedResponse(params: {
     ? 'confirmed_sensor_alert'
     : 'observation_unavailable';
 
-  if (hardwareHazard) {
-    spoken = `Caution! ${hardwareHazard.description} Visual AI analysis is currently unavailable.`;
-  } else if (errorCode === 'NO_FRESH_IMAGE') {
+  if (errorCode === 'NO_FRESH_IMAGE') {
     const targetMatch = goal
       ? memory.find((m) => m.label.toLowerCase().includes(goal.toLowerCase()))
       : null;

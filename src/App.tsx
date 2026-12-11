@@ -319,34 +319,6 @@ export default function App() {
   audioOwnershipRef.current = audioOwnership;
 
   // Device Telemetry & Analytics Gateway Hook (SSE + fallback polling)
-  const handleTelemetryAlert = useCallback(
-    (alert: {
-      deviceId: string;
-      sourceMode: 'hardware' | 'simulator';
-      type: string;
-      severity: 'caution' | 'critical';
-      description: string;
-    }) => {
-      const mappedType: HazardAlert['type'] =
-        alert.type.includes('cliff') || alert.type.includes('drop') ? 'dropoff' : 'obstacle';
-      const hazard: HazardAlert = {
-        id: `${alert.deviceId}-${Date.now()}`,
-        type: mappedType,
-        severity: alert.severity,
-        description: alert.description,
-        clockPosition: "12 o'clock",
-        source: alert.sourceMode === 'hardware' ? 'sensor_hardware' : 'sensor_simulator',
-        timestamp: Date.now(),
-      };
-      setActiveHazard(hazard);
-      if (alert.sourceMode !== 'hardware' && (audioOwnershipRef.current !== 'wearable' || !activeDeviceRef.current?.connected)) {
-        speakText(alert.description, settingsRef.current.speechRate);
-      }
-      updateStats((s) => ({ ...s, hazards: s.hazards + 1 }));
-    },
-    [updateStats]
-  );
-
   const handleAudioOwnershipChange = useCallback(async (mode: 'browser' | 'wearable' | 'test') => {
     setAudioOwnership(mode);
     try {
@@ -358,6 +330,7 @@ export default function App() {
     } catch {}
   }, []);
 
+  const observeLiveTurnRef = useRef<(transcript: string) => void>(() => {});
   const handleWearableVoiceTurn = useCallback((turn: any) => {
     if (turn.transcript) {
       setSpokenTranscript(turn.transcript);
@@ -365,9 +338,7 @@ export default function App() {
     if (turn.spokenResponse) {
       setAssistantResponse(turn.spokenResponse);
     }
-    if (turn.analysis?.hazard) {
-      setActiveHazard(turn.analysis.hazard);
-    }
+    if (turn.status === 'completed' && turn.transcript) observeLiveTurnRef.current(turn.transcript);
   }, []);
 
   const handleWearableGoalUpdate = useCallback((update: { deviceId: string; goal: GoalTask | null }) => {
@@ -390,7 +361,6 @@ export default function App() {
     refreshAnalytics,
   } = useDeviceTelemetry({
     selectedDeviceId: settings.selectedWearableDeviceId,
-    onAlert: handleTelemetryAlert,
     onVoiceTurn: handleWearableVoiceTurn,
     onGoalUpdate: handleWearableGoalUpdate,
   });
@@ -716,7 +686,6 @@ export default function App() {
           activeHazard?.severity === 'critical' && activeHazard.source === 'sensor_hardware';
         if (data.hazard && !hasActiveHardwareHazard) {
           setActiveHazard({ ...data.hazard, source: 'vision_ai', timestamp: Date.now() });
-          spoken = `Caution: ${data.hazard.description} at ${data.hazard.clockPosition}.`;
           updateStats((s) => ({ ...s, hazards: s.hazards + 1 }));
         } else if (!data.hazard && !hasActiveHardwareHazard) {
           setActiveHazard(null);
@@ -976,69 +945,6 @@ export default function App() {
     [executeAnalysis, updateStats]
   );
 
-  // Active Object-Find Verification Loop (only triggers when goal & autoContinuousFind & live camera are active)
-  const activeGoalId = currentGoal?.id ?? null;
-  const activeGoalState = currentGoal?.state ?? null;
-
-  useEffect(() => {
-    if (!activeGoalId || activeGoalState !== 'active') return;
-    if (!settings.autoContinuousFind) return;
-
-    let cancelled = false;
-    let lastHeading: number | null = null;
-    let stationaryCount = 0;
-
-    const timer = setInterval(async () => {
-      if (cancelled) return;
-      const goal = currentGoalRef.current;
-      if (!goal || goal.state !== 'active') return;
-      if (isProcessingRef.current || isSpeaking()) return;
-      if (!isCameraReadyRef.current) return;
-
-      const curHeading = cameraRef.current?.heading ?? activeDeviceRef.current?.sensors.imu?.heading ?? null;
-      if (curHeading != null && lastHeading != null) {
-        const delta = Math.abs((curHeading - lastHeading + 360) % 360);
-        const angularDiff = delta > 180 ? 360 - delta : delta;
-        if (angularDiff < 10) {
-          stationaryCount++;
-          if (stationaryCount >= 2 && goal.targetObject) {
-            const guidance = `Still looking for ${goal.targetObject}. Slowly pan the camera left or right.`;
-            setAssistantResponse(guidance);
-            speakText(guidance, settingsRef.current.speechRate);
-            stationaryCount = 0;
-            return;
-          }
-        } else {
-          stationaryCount = 0;
-        }
-      }
-      lastHeading = curHeading;
-
-      await executeAnalysis('find', '', goal.targetObject ?? null, 'object_query');
-    }, 6000);
-
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, [activeGoalId, activeGoalState, settings.autoContinuousFind, executeAnalysis]);
-
-  // Continuous Scene Watch Mode (non-overlapping, rate-limited)
-  useEffect(() => {
-    if (!settings.continuousWatchMode) return;
-
-    const timer = setInterval(async () => {
-      if (!settingsRef.current.continuousWatchMode) return;
-      if (!isCameraReadyRef.current) return;
-      if (isProcessingRef.current || isSpeaking()) return;
-      if (currentGoalRef.current?.state === 'active') return;
-
-      await executeAnalysis('describe', 'Periodic continuous watch observation', null, 'scene_analysis');
-    }, 7000);
-
-    return () => clearInterval(timer);
-  }, [settings.continuousWatchMode, executeAnalysis]);
-
   const handleVoiceInterrupt = useCallback(() => {
     stopSpeaking();
   }, []);
@@ -1078,28 +984,10 @@ export default function App() {
         firebase.saveMemory(item).catch(() => {});
       }
     },
-    onHardwareEvent: (evt) => {
-      if (evt.event === 'PROXIMITY_CRITICAL' && evt.distanceCm != null) {
-        setActiveHazard({
-          id: `live-hw-${Date.now()}`,
-          type: 'obstacle',
-          severity: 'critical',
-          description: `Forward VL53L0X measures obstacle within ${Math.round(evt.distanceCm)} cm.`,
-          clockPosition: "12 o'clock",
-          source: 'sensor_hardware',
-          timestamp: Date.now(),
-        });
-      }
-    },
     onTurnComplete: ({ userTranscript, assistantTranscript }) => {
       if (userTranscript) setSpokenTranscript(userTranscript);
       setAssistantResponse(assistantTranscript);
-      if (userTranscript && isCameraReadyRef.current) {
-        const intent = parseVoiceIntent(userTranscript);
-        if ((intent.mode === 'find' || intent.mode === 'navigate') && intent.goal) {
-          void handleUserQuery(userTranscript, true);
-        }
-      }
+      if (userTranscript) observeLiveTurnRef.current(userTranscript);
       if (firebase.user) {
         firebase
           .logLiveConversationTurn({
@@ -1117,20 +1005,17 @@ export default function App() {
 
   const structuredAnalysisRef = useRef(executeAnalysis);
   structuredAnalysisRef.current = executeAnalysis;
-  // Refresh structured perception independently of conversational audio.
-  useEffect(() => {
-    if (liveVoice.status !== 'connected' && !['vision', 'finder', 'spatial'].includes(activeSection)) return;
-    if (!isCameraReady && settings.cameraSource !== 'esp32_camera') return;
-    const refresh = () => {
-      if (isProcessingRef.current) return;
-      const goal = currentGoalRef.current;
-      const finding = goal?.state === 'active' || goal?.state === 'need_observation';
-      void structuredAnalysisRef.current(finding ? 'find' : 'describe', '', finding ? goal?.targetObject : null, finding ? 'object_query' : 'scene_analysis', true);
-    };
-    refresh();
-    const timer = setInterval(refresh, 12000);
-    return () => clearInterval(timer);
-  }, [liveVoice.status, isCameraReady, activeSection, settings.cameraSource]);
+  // Analyze a fresh snapshot after each completed conversation, without extra speech.
+  observeLiveTurnRef.current = (transcript) => {
+    const text = transcript.trim();
+    if (!text || /\b(stop|cancel|never mind|be quiet)\b/i.test(text)) return;
+    const intent = parseVoiceIntent(text);
+    if (intent.goal && (intent.mode === 'find' || intent.mode === 'navigate')) {
+      void handleUserQuery(text, true);
+    } else {
+      void structuredAnalysisRef.current('describe', text, null, 'scene_analysis', true);
+    }
+  };
 
   const handleToggleLiveVoice = useCallback(async () => {
     if (liveVoice.status === 'connected' || liveVoice.status === 'connecting') {
@@ -1734,48 +1619,6 @@ export default function App() {
                   </button>
                 </div>
               )}
-
-              {/* Continuous Watch Mode Toggle */}
-              <div className="flex items-center justify-between gap-3 rounded-xl bg-card border border-border p-3.5">
-                <div className="flex items-center gap-3">
-                  <div
-                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border ${
-                      settings.continuousWatchMode
-                        ? 'bg-primary/20 text-primary border-primary/50'
-                        : 'bg-secondary text-muted-foreground border-border'
-                    }`}
-                  >
-                    <Radio className="h-4 w-4" />
-                  </div>
-                  <div>
-                    <div className="font-bold text-sm text-foreground">
-                      Continuous Watch Mode
-                    </div>
-                    <p className="text-xs text-muted-foreground">
-                      Periodic AI Visual Analysis snapshots every 7s while camera streams
-                    </p>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = !settings.continuousWatchMode;
-                    updateSettings({ ...settings, continuousWatchMode: next });
-                    speakText(
-                      next ? 'Continuous watch mode activated.' : 'Continuous watch mode paused.',
-                      settings.speechRate
-                    );
-                  }}
-                  className={`min-h-[42px] rounded-lg px-3.5 py-2 font-bold text-xs border transition-colors shrink-0 ${
-                    settings.continuousWatchMode
-                      ? 'bg-destructive/15 text-destructive border-destructive/40 hover:bg-destructive/25'
-                      : 'bg-primary text-primary-foreground border-primary hover:brightness-110'
-                  }`}
-                >
-                  {settings.continuousWatchMode ? 'Pause Watch' : 'Enable Watch'}
-                </button>
-              </div>
 
               {/* Quick Voice Mode Actions */}
               <div className="grid grid-cols-2 gap-2.5">

@@ -18,7 +18,7 @@ export const DEFAULT_LIVE_MODEL = 'gemini-3.8-live';
 export const ALLOWED_LIVE_VOICES = ['Zephyr', 'Puck', 'Charon', 'Kore', 'Fenrir'] as const;
 export type LiveVoicePersona = (typeof ALLOWED_LIVE_VOICES)[number];
 
-const SENTRA_LIVE_SYSTEM_INSTRUCTION = `You are SENTRA, a real-time voice-first assistive companion for blind and visually impaired users, connected to a two-board ESP32-S3 sensor controller + paired ESP32-CAM wearable (with discrete INMP441 mic and MAX98357A speaker audio).
+const SENTRA_LIVE_SYSTEM_INSTRUCTION = `Respond only when the user speaks or asks a question. Do not announce sensor readings or hazards unprompted. You are SENTRA, a real-time voice-first assistive companion for blind and visually impaired users, connected to a two-board ESP32-S3 sensor controller + paired ESP32-CAM wearable (with discrete INMP441 mic and MAX98357A speaker audio).
 
 GROUNDING & HARDWARE RULES:
 1. Ground visual claims strictly in the live camera frames attached to this session. Never invent objects, doors, stairs, or safe walking paths not seen right now.
@@ -364,12 +364,6 @@ export function attachLiveVoiceWebSocket(params: {
         sensorFusion: initialFusion,
       });
 
-      // Push initial hardware context into the live session without fabricating unseen objects
-      if (initialState?.connected) {
-        session.sendRealtimeInput({
-          text: `[SYSTEM HARDWARE STATUS] Wearable ${activeDeviceId} (${initialState.sourceMode}) connected. ${initialFusion.summaryText}`,
-        });
-      }
     } catch (err: any) {
       sendJson({
         type: 'error',

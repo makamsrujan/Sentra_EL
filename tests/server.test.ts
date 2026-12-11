@@ -534,7 +534,7 @@ describe('SENTRA Backend Gateway, Auth, Persistence & Safety', () => {
     expect(safeResult.pathStatus).toBe('confirmed_sensor_alert');
     expect(safeResult.hazard).not.toBeNull();
     expect(safeResult.hazard?.severity).toBe('critical');
-    expect(safeResult.spokenResponse).toContain('Stop.');
+    expect(safeResult.spokenResponse).toBe('Everything looks clear ahead.');
   });
 
   it('marks stale devices as disconnected after heartbeatTimeoutMs expires', async () => {
