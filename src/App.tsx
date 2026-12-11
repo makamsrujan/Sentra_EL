@@ -48,6 +48,9 @@ import {
 import { useFirebase } from './contexts/FirebaseContext';
 import { useGeminiLiveVoice } from './hooks/useGeminiLiveVoice';
 import type { LiveVoiceName } from './lib/firebase';
+import { PersistentNavigationEngine } from './utils/navigationEngine';
+import { PriorityAudioManager } from './utils/priorityAudio';
+import { researchLogger } from './utils/researchLogger';
 import {
   Mic,
   MicOff,
@@ -942,6 +945,18 @@ export default function App() {
     onUnsupportedFallback: () => setShowTextInput(true),
   });
 
+  const navigationEngineRef = useRef<PersistentNavigationEngine | null>(null);
+  if (!navigationEngineRef.current) {
+    navigationEngineRef.current = new PersistentNavigationEngine();
+  }
+  const liveVoiceStopPlaybackRef = useRef<(() => void) | null>(null);
+  const priorityAudioRef = useRef<PriorityAudioManager | null>(null);
+  if (!priorityAudioRef.current) {
+    priorityAudioRef.current = new PriorityAudioManager({
+      interruptGeminiAudio: () => liveVoiceStopPlaybackRef.current?.(),
+    });
+  }
+
   const liveVoice = useGeminiLiveVoice({
     memories,
     deviceId: settings.selectedWearableDeviceId,
@@ -957,6 +972,57 @@ export default function App() {
       saveMemoriesLocally([item, ...memoriesRef.current.filter((m) => m.id !== item.id)]);
       if (firebase.user) {
         firebase.saveMemory(item).catch(() => {});
+      }
+    },
+    onNavigationEvent: (evt) => {
+      const nav = navigationEngineRef.current;
+      if (!nav) return;
+      if (evt.event === 'STARTED' && evt.destination) {
+        nav.startNavigation(evt.destination);
+      } else if (evt.event === 'ARRIVED') {
+        nav.markArrived();
+      } else if (evt.event === 'CANCELLED') {
+        nav.cancel();
+      }
+    },
+    onHardwareEvent: (evt) => {
+      if (evt.event === 'PROXIMITY_CRITICAL') {
+        const now = Date.now();
+        const distText =
+          typeof evt.distanceCm === 'number' && Number.isFinite(evt.distanceCm)
+            ? `${Math.round(evt.distanceCm)} centimeters`
+            : 'close range';
+        const nav = navigationEngineRef.current;
+        const navSnap = nav?.updatePerception({
+          now,
+          hazardLevel: 'critical',
+          hazardReason: `Obstacle at ${distText}`,
+          visualFresh: false,
+          frameTimestamp: null,
+          allowDirectionalGuidance: false,
+        });
+        const audioResult = priorityAudioRef.current?.dispatch({
+          text: `Stop! Obstacle ahead at ${distText}.`,
+          priority: 'emergency',
+          dedupeKey: 'live-proximity-critical',
+          playLocalChime: true,
+          now,
+        });
+        researchLogger.record({
+          recordedAtMs: now,
+          eventType: 'hazard_detected',
+          sensorTimestampMs: activeDeviceRef.current?.lastTelemetryAt ?? null,
+          cameraFrameAgeMs: activeDeviceRef.current?.frameAgeMs ?? null,
+          hazardDetectionLatencyMs:
+            activeDeviceRef.current?.lastTelemetryAt != null
+              ? Math.max(0, now - activeDeviceRef.current.lastTelemetryAt)
+              : null,
+          audioWarningLatencyMs: audioResult?.latencyMs ?? null,
+          falseAlert: false,
+          navigationInterruption: Boolean(evt.activeDestination || navSnap?.state === 'HAZARD_STOP'),
+          navigationState: navSnap?.state ?? null,
+          notes: `PROXIMITY_CRITICAL at ${distText}`,
+        });
       }
     },
     onTurnComplete: ({ userTranscript, assistantTranscript }) => {
@@ -977,6 +1043,7 @@ export default function App() {
     },
   });
 
+  liveVoiceStopPlaybackRef.current = liveVoice.stopPlaybackQueue;
   liveVoiceConnectRef.current = liveVoice.connect;
   liveVoiceStatusRef.current = liveVoice.status;
 

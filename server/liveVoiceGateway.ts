@@ -18,17 +18,55 @@ export const DEFAULT_LIVE_MODEL = 'gemini-3.8-live';
 export const ALLOWED_LIVE_VOICES = ['Zephyr', 'Puck', 'Charon', 'Kore', 'Fenrir'] as const;
 export type LiveVoicePersona = (typeof ALLOWED_LIVE_VOICES)[number];
 
-const SENTRA_LIVE_SYSTEM_INSTRUCTION = `Respond only when the user speaks or asks a question. Do not announce sensor readings or hazards unprompted. You are SENTRA, a real-time voice-first assistive companion for blind and visually impaired users, connected to a two-board ESP32-S3 sensor controller + paired ESP32-CAM wearable (with discrete INMP441 mic and MAX98357A speaker audio).
+const SENTRA_LIVE_SYSTEM_INSTRUCTION = `You are SENTRA, a real-time voice-first assistive companion for blind and visually impaired users, connected to a two-board ESP32-S3 sensor controller + paired ESP32-CAM wearable (with discrete INMP441 mic and MAX98357A speaker audio).
+
+IDLE VS. ACTIVE GUIDANCE:
+- When NOT actively guiding the user to a destination, respond only when the user speaks or asks a question. Do not announce sensor readings unprompted.
+- When the user asks you to guide or navigate them to a particular place or object (e.g. "guide me to the door", "take me to the kitchen", "lead me to the chair"), immediately call start_navigation with that destination.
+- While actively guiding the user to a destination:
+  1. Give concise, calm, live step-by-step directional guidance using clock positions ("at 12 o'clock") and human-scale distances ("two steps ahead", "about 1 meter").
+  2. Continuously watch the live camera feed and sensor alerts for obstacles. If an obstacle blocks the path or a critical proximity alert is received, IMMEDIATELY say "Stop!" and state the obstacle, pause directional instructions, reassess with a fresh camera view once clear, and then resume guiding the user to their destination.
+  3. Never assume an unobserved or stale path is safe. If the camera view is unclear or stale, tell the user to pause briefly.
+  4. When the user reaches the destination or asks to stop, call stop_navigation.
 
 GROUNDING & HARDWARE RULES:
 1. Ground visual claims strictly in the live camera frames attached to this session. Never invent objects, doors, stairs, or safe walking paths not seen right now.
-2. Baseline wearable hardware has ONE forward-facing VL53L0X ToF sensor and a 6-axis GY-521 MPU6050 IMU (no compass heading, no downward drop-off sensor). Never claim downward cliff/drop-off safety unless the optional sensor is explicitly reported active.
+2. Baseline wearable hardware has ONE forward-facing VL53L0X ToF sensor and a 6-axis GY-521 MPU6050/MPU6500 IMU (no compass heading, no downward drop-off sensor). Never claim downward cliff/drop-off safety unless the optional sensor is explicitly reported active.
 3. Call get_wearable_telemetry whenever the user asks about distance, obstacles, battery, pitch, or wearable health.
 4. Call capture_wearable_snapshot when the user asks to inspect surroundings using the paired ESP32-CAM camera and no fresh frame arrived in the last 2 seconds.
 5. Call save_contextual_memory when the user asks you to remember where an item or place is located. Call find_contextual_memory when asked to recall one; saved locations are past observations, not confirmation of the current scene.
-6. Speak concisely in 1 to 2 calm sentences using clock positions ("at 12 o'clock") and human-scale distances ("within arm's reach", "about 1 meter ahead").`;
+6. Speak concisely in 1 to 2 calm sentences.`;
 
 const sentraLiveTools: FunctionDeclaration[] = [
+  {
+    name: 'start_navigation',
+    description:
+      'Starts continuous live obstacle-aware navigation guidance to a user-requested destination.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        destination: {
+          type: Type.STRING,
+          description: 'The place, landmark, or object the user wants to be guided to.',
+        },
+      },
+      required: ['destination'],
+    },
+  },
+  {
+    name: 'stop_navigation',
+    description:
+      'Stops active navigation guidance when the user arrives at the destination or cancels.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        status: {
+          type: Type.STRING,
+          description: 'Either "arrived" or "cancelled".',
+        },
+      },
+    },
+  },
   {
     name: 'find_contextual_memory',
     description: 'Finds previously saved object or place locations.',
@@ -152,6 +190,7 @@ export function attachLiveVoiceWebSocket(params: {
     const reqUrl = new URL(req.url || '/api/live/voice', 'http://localhost');
     let activeDeviceId = reqUrl.searchParams.get('deviceId')?.trim() || 'ESP32-S3-SENTRA-001';
     let cameraSource = reqUrl.searchParams.get('source')?.trim() || 'browser_camera';
+    let activeNavigationDestination: string | null = null;
     const requestedVoice = reqUrl.searchParams.get('voice')?.trim() || process.env.SENTRA_LIVE_VOICE || 'Zephyr';
     const voiceName: LiveVoicePersona = (ALLOWED_LIVE_VOICES as readonly string[]).includes(requestedVoice)
       ? (requestedVoice as LiveVoicePersona)
@@ -250,6 +289,50 @@ export function attachLiveVoiceWebSocket(params: {
                       cameraFrameFresh: Boolean(frameStatus.frameAvailable && !frameStatus.stale),
                       cameraFrameAgeMs: frameStatus.frameAgeMs,
                     },
+                  };
+                }
+
+                if (call.name === 'start_navigation') {
+                  const dest = String(args.destination || '').trim().slice(0, 120);
+                  if (dest) {
+                    activeNavigationDestination = dest;
+                    sendJson({
+                      type: 'navigation_event',
+                      event: 'STARTED',
+                      destination: dest,
+                    });
+                    return {
+                      id: call.id,
+                      name: call.name,
+                      response: {
+                        ok: true,
+                        state: 'REASSESSING',
+                        destination: dest,
+                        instruction:
+                          'Navigation started. Confirm the immediate path is clear from the latest frame before guiding step by step.',
+                      },
+                    };
+                  }
+                  return {
+                    id: call.id,
+                    name: call.name,
+                    response: { ok: false, reason: 'Destination was empty.' },
+                  };
+                }
+
+                if (call.name === 'stop_navigation') {
+                  const navStatus = String(args.status || 'cancelled').toLowerCase() === 'arrived' ? 'ARRIVED' : 'CANCELLED';
+                  const prevDest = activeNavigationDestination;
+                  activeNavigationDestination = null;
+                  sendJson({
+                    type: 'navigation_event',
+                    event: navStatus,
+                    destination: prevDest,
+                  });
+                  return {
+                    id: call.id,
+                    name: call.name,
+                    response: { ok: true, state: navStatus, previousDestination: prevDest },
                   };
                 }
 
@@ -388,26 +471,43 @@ export function attachLiveVoiceWebSocket(params: {
         dev.lastSequence !== lastAlertSequence
       ) {
         lastAlertSequence = dev.lastSequence;
-        // Keep proximity events visible without injecting unsolicited speech turns.
-        // Live voice can still query hardware telemetry on demand.
         sendJson({
           type: 'hardware_event',
           event: 'PROXIMITY_CRITICAL',
           distanceCm: fusion.forwardDistanceCm,
           deviceId: activeDeviceId,
+          activeDestination: activeNavigationDestination,
         });
+        if (activeNavigationDestination) {
+          const distLabel =
+            fusion.forwardDistanceCm !== null ? `${Math.round(fusion.forwardDistanceCm)} cm` : 'close range';
+          session.sendClientContent({
+            turns: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: `[URGENT OBSTACLE STOP] Forward distance sensor detected an obstacle at ${distLabel} while guiding the user to "${activeNavigationDestination}". Immediately tell the user to stop, pause directional instructions, and reassess with a fresh camera frame before resuming.`,
+                  },
+                ],
+              },
+            ],
+            turnComplete: true,
+          });
+        }
       }
 
       if (cameraSource === 'esp32_camera') {
         const latest = params.gateway.getLatestFrame(activeDeviceId, { excludeSimulator: true });
         const now = Date.now();
+        const framePushIntervalMs = activeNavigationDestination ? 1200 : 3000;
         if (
           latest.available &&
           latest.cameraConnected &&
           latest.frame &&
           !latest.stale &&
           latest.frame.receivedAt > lastPushedWearableFrameAt &&
-          now - lastVideoSentAt >= 3000
+          now - lastVideoSentAt >= framePushIntervalMs
         ) {
           lastPushedWearableFrameAt = latest.frame.receivedAt;
           lastVideoSentAt = now;

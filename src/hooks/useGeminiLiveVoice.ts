@@ -18,7 +18,8 @@ export interface LiveVoiceHookOptions {
   memories?: SentraMemoryItem[];
   captureBrowserSnapshot?: () => Promise<{ dataUrl: string | null; timestamp: number | null }>;
   onMemorySaved?: (item: SentraMemoryItem) => void;
-  onHardwareEvent?: (evt: { event: string; distanceCm?: number | null; deviceId?: string }) => void;
+  onHardwareEvent?: (evt: { event: string; distanceCm?: number | null; deviceId?: string; activeDestination?: string | null }) => void;
+  onNavigationEvent?: (evt: { event: 'STARTED' | 'ARRIVED' | 'CANCELLED'; destination?: string | null }) => void;
   onTurnComplete?: (turn: { userTranscript: string; assistantTranscript: string }) => void;
 }
 
@@ -91,6 +92,8 @@ export function useGeminiLiveVoice(options: LiveVoiceHookOptions) {
   onMemorySavedRef.current = options.onMemorySaved;
   const onHardwareEventRef = useRef(options.onHardwareEvent);
   onHardwareEventRef.current = options.onHardwareEvent;
+  const onNavigationEventRef = useRef(options.onNavigationEvent);
+  onNavigationEventRef.current = options.onNavigationEvent;
   const onTurnCompleteRef = useRef(options.onTurnComplete);
   onTurnCompleteRef.current = options.onTurnComplete;
 
@@ -344,6 +347,10 @@ export function useGeminiLiveVoice(options: LiveVoiceHookOptions) {
             onHardwareEventRef.current?.(msg);
             return;
           }
+          if (msg.type === 'navigation_event') {
+            onNavigationEventRef.current?.(msg);
+            return;
+          }
           if (msg.type === 'hardware_state') {
             setHardwareLinked(Boolean(msg.connected));
             return;
@@ -407,5 +414,6 @@ export function useGeminiLiveVoice(options: LiveVoiceHookOptions) {
     connect,
     disconnect,
     sendTextTurn,
+    stopPlaybackQueue,
   };
 }
