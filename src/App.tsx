@@ -1053,6 +1053,35 @@ export default function App() {
   liveVoiceConnectRef.current = liveVoice.connect;
   liveVoiceStatusRef.current = liveVoice.status;
 
+  const pendingLivePromptRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (liveVoice.status === 'connected' && pendingLivePromptRef.current) {
+      const prompt = pendingLivePromptRef.current;
+      pendingLivePromptRef.current = null;
+      liveVoice.sendTextTurn(prompt);
+    }
+  }, [liveVoice.status, liveVoice.sendTextTurn]);
+
+  const sendViaGeminiLive = useCallback(
+    async (prompt: string) => {
+      const clean = prompt.trim();
+      if (!clean) return;
+      if (liveVoice.status === 'connected') {
+        liveVoice.sendTextTurn(clean);
+        return;
+      }
+      pendingLivePromptRef.current = clean;
+      stopSpeaking();
+      if (settingsRef.current.wakeWordEnabled) {
+        voice.disableWakeWord();
+      }
+      if (liveVoice.status !== 'connecting') {
+        await liveVoice.connect();
+      }
+    },
+    [liveVoice, voice]
+  );
+
   const handleToggleLiveVoice = useCallback(async () => {
     if (liveVoice.status === 'connected' || liveVoice.status === 'connecting') {
       liveVoice.disconnect();
@@ -1623,11 +1652,15 @@ export default function App() {
                 </div>
               )}
 
-              {/* Quick Voice Mode Actions */}
+              {/* Quick Voice Mode Actions (routed through Gemini 3.8 Live) */}
               <div className="grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
-                  onClick={() => executeAnalysis('describe', '', null, 'scene_analysis')}
+                  onClick={() =>
+                    void sendViaGeminiLive(
+                      'Describe what is in front of me right now, including any obstacles and clock positions.'
+                    )
+                  }
                   disabled={isProcessing}
                   className="flex min-h-[52px] items-center justify-center gap-2 rounded-xl bg-secondary p-3.5 text-sm sm:text-base font-bold border border-border hover:bg-card transition-colors disabled:opacity-60"
                 >
@@ -1645,7 +1678,9 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => executeAnalysis('read', 'Read any visible text', null, 'scene_analysis')}
+                  onClick={() =>
+                    void sendViaGeminiLive('Read any visible text in front of me right now.')
+                  }
                   disabled={isProcessing}
                   className="flex min-h-[52px] items-center justify-center gap-2 rounded-xl bg-secondary p-3.5 text-sm sm:text-base font-bold border border-border hover:bg-card transition-colors disabled:opacity-60"
                 >
@@ -1655,11 +1690,8 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() =>
-                    executeAnalysis(
-                      'remember',
-                      'Remember the main objects and landmarks visible here',
-                      null,
-                      'scene_analysis'
+                    void sendViaGeminiLive(
+                      'Remember the main objects and landmarks visible here right now using save_contextual_memory.'
                     )
                   }
                   disabled={isProcessing}
@@ -1676,7 +1708,9 @@ export default function App() {
                   onSubmit={(e) => {
                     e.preventDefault();
                     if (quickFindValue.trim()) {
-                      handleUserQuery(`Find ${quickFindValue.trim()}`);
+                      void sendViaGeminiLive(
+                        `Help me find ${quickFindValue.trim()} in the live camera view and guide me to it.`
+                      );
                       setQuickFindValue('');
                       setShowQuickFindInput(false);
                     }
