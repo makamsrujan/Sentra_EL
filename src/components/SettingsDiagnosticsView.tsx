@@ -158,10 +158,11 @@ export const SettingsDiagnosticsView: React.FC<SettingsDiagnosticsViewProps> = (
   const handleRunGeminiDiagnostic = useCallback(async () => {
     setCheckingGemini(true);
     setGeminiDiagError(null);
+    setGeminiDiag(null);
     try {
       const result = await runGeminiDiagnostic();
       setGeminiDiag(result);
-      await runDiagnosticsRefresh();
+      void runDiagnosticsRefresh();
     } catch (err: any) {
       setGeminiDiagError(err?.message || 'Gemini diagnostic request failed');
     } finally {
@@ -517,6 +518,12 @@ export const SettingsDiagnosticsView: React.FC<SettingsDiagnosticsViewProps> = (
             )}
           </div>
         </div>
+
+        {(checkingGemini || geminiDiag || geminiDiagError) && (
+          <p role="status" aria-live="polite" className="rounded-lg border border-border bg-secondary px-3 py-2 text-sm break-words">
+            {checkingGemini ? 'Checking Gemini access; this can take up to 45 seconds.' : geminiDiagError || geminiDetail}
+          </p>
+        )}
 
         {health?.supportedModels && (
           <p className="text-[11px] font-mono text-muted-foreground">

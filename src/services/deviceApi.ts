@@ -24,12 +24,28 @@ export async function fetchHealthStatus(): Promise<SystemHealthStatus> {
 }
 
 export async function runGeminiDiagnostic(): Promise<GeminiDiagnosticResult> {
-  const res = await fetch('/api/gemini/diagnostic', {
-    method: 'POST',
-    cache: 'no-store',
-  });
-  if (!res.ok) throw new Error(`Gemini diagnostic request failed (${res.status})`);
-  return res.json();
+  const controller = new AbortController();
+  // The server may test two models, each with a 20-second timeout.
+  const timeout = setTimeout(() => controller.abort(), 45000);
+  try {
+    const res = await fetch('/api/gemini/diagnostic', {
+      method: 'POST', cache: 'no-store', signal: controller.signal,
+    });
+    if (res.status === 401 || res.status === 403) {
+      throw new Error('Your SENTRA session has expired. Reopen the app and unlock it, then try again.');
+    }
+    if (!res.ok) throw new Error(`Gemini diagnostic request failed (HTTP ${res.status}).`);
+    const result = await res.json();
+    if (typeof result?.ok !== 'boolean' || typeof result?.apiReachable !== 'boolean') {
+      throw new Error('The server returned an invalid Gemini diagnostic result.');
+    }
+    return result;
+  } catch (err) {
+    if (controller.signal.aborted) throw new Error('Gemini diagnostic timed out. Check your connection and try again.');
+    throw err;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 export async function fetchDeviceStatus(deviceId?: string): Promise<{
