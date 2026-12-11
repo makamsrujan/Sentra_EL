@@ -429,11 +429,25 @@ export function createSentraApp(options?: {
         : undefined);
     const bootSession = rawBootSession ? rawBootSession.trim().slice(0, 64) || undefined : undefined;
 
+    const capTsRaw =
+      req.header('x-capture-timestamp-ms')
+        ? Number(req.header('x-capture-timestamp-ms'))
+        : typeof req.query.captureTimestampMs === 'string'
+        ? Number(req.query.captureTimestampMs)
+        : !Buffer.isBuffer(req.body) && req.body?.captureTimestampMs !== undefined
+        ? Number(req.body.captureTimestampMs)
+        : undefined;
+    const captureTimestampMs =
+      capTsRaw !== undefined && Number.isFinite(capTsRaw) && capTsRaw >= 0
+        ? Math.floor(capTsRaw)
+        : undefined;
+
     const result = gateway.ingestFrame({
       deviceId,
       buffer: jpegBuffer,
       sequence,
       bootSessionId: bootSession,
+      captureTimestampMs,
       sourceMode: 'hardware',
     });
 

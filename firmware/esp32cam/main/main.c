@@ -141,7 +141,7 @@ static esp_err_t init_camera(void) {
     return ESP_OK;
 }
 
-static esp_err_t upload_jpeg_with_retries(const uint8_t *buf, size_t len, uint32_t seq) {
+static esp_err_t upload_jpeg_with_retries(const uint8_t *buf, size_t len, uint32_t seq, int64_t capture_ts_ms) {
     char url[256];
     if (sentra_cam_build_frame_url(CONFIG_SENTRA_CAM_BACKEND_URL, CONFIG_SENTRA_CAM_DEVICE_ID, url, sizeof(url)) <= 0) {
         return ESP_ERR_INVALID_ARG;
@@ -149,6 +149,8 @@ static esp_err_t upload_jpeg_with_retries(const uint8_t *buf, size_t len, uint32
 
     char seq_hdr[16];
     snprintf(seq_hdr, sizeof(seq_hdr), "%u", (unsigned)seq);
+    char ts_hdr[24];
+    snprintf(ts_hdr, sizeof(ts_hdr), "%lld", (long long)capture_ts_ms);
 
     const uint8_t max_retries = (uint8_t)CONFIG_SENTRA_CAM_MAX_UPLOAD_RETRIES;
     esp_err_t last_err = ESP_FAIL;
@@ -176,6 +178,7 @@ static esp_err_t upload_jpeg_with_retries(const uint8_t *buf, size_t len, uint32
         esp_http_client_set_header(client, "X-Device-Id", CONFIG_SENTRA_CAM_DEVICE_ID);
         esp_http_client_set_header(client, "X-Boot-Session", s_boot_session);
         esp_http_client_set_header(client, "X-Frame-Sequence", seq_hdr);
+        esp_http_client_set_header(client, "X-Capture-Timestamp-Ms", ts_hdr);
         esp_http_client_set_post_field(client, (const char *)buf, (int)len);
 
         last_err = esp_http_client_perform(client);
@@ -229,14 +232,21 @@ void app_main(void) {
     }
 
     uint32_t frame_seq = 1;
+    uint8_t consecutive_failures = 0;
+    uint8_t current_quality = CONFIG_SENTRA_CAM_JPEG_QUALITY;
+    uint32_t current_interval_ms = CONFIG_SENTRA_CAM_FRAME_INTERVAL_MS;
     for (;;) {
         camera_fb_t *fb = esp_camera_fb_get();
         if (!fb) {
             ESP_LOGW(TAG, "esp_camera_fb_get returned NULL");
+            if (consecutive_failures < 255) {
+                consecutive_failures++;
+            }
             vTaskDelay(pdMS_TO_TICKS(500));
             continue;
         }
 
+        int64_t capture_ts_ms = esp_timer_get_time() / 1000;
         bool valid_jpeg = (fb->format == PIXFORMAT_JPEG) && sentra_cam_validate_jpeg(fb->buf, fb->len);
         if (!valid_jpeg) {
             ESP_LOGW(TAG, "Captured invalid JPEG buffer (len=%u, format=%d)", (unsigned)fb->len, (int)fb->format);
@@ -244,12 +254,27 @@ void app_main(void) {
             ESP_LOGI(TAG, "[LOCAL JPEG BENCH] Valid OV2640 JPEG captured: seq=%u len=%u bytes (SOI/EOI OK)",
                      (unsigned)frame_seq++, (unsigned)fb->len);
         } else if (s_wifi_connected) {
-            (void)upload_jpeg_with_retries(fb->buf, fb->len, frame_seq++);
+            int64_t upload_start_ms = esp_timer_get_time() / 1000;
+            esp_err_t upload_err = upload_jpeg_with_retries(fb->buf, fb->len, frame_seq++, capture_ts_ms);
+            int64_t rtt_raw = (esp_timer_get_time() / 1000) - upload_start_ms;
+            uint32_t rtt_ms = rtt_raw > 0 ? (uint32_t)rtt_raw : 0U;
+            if (upload_err == ESP_OK) {
+                consecutive_failures = 0;
+            } else if (consecutive_failures < 255) {
+                consecutive_failures++;
+            }
+            sentra_cam_stream_params_t adapted = sentra_cam_adapt_stream_params(rtt_ms, consecutive_failures);
+            sensor_t *s = esp_camera_sensor_get();
+            if (s && s->set_quality && adapted.jpeg_quality != current_quality) {
+                s->set_quality(s, adapted.jpeg_quality);
+                current_quality = adapted.jpeg_quality;
+            }
+            current_interval_ms = adapted.frame_interval_ms;
         } else {
             ESP_LOGI(TAG, "Captured valid JPEG (%u bytes); waiting for Wi-Fi...", (unsigned)fb->len);
         }
 
         esp_camera_fb_return(fb);
-        vTaskDelay(pdMS_TO_TICKS(CONFIG_SENTRA_CAM_FRAME_INTERVAL_MS));
+        vTaskDelay(pdMS_TO_TICKS(current_interval_ms));
     }
 }

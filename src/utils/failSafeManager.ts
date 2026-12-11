@@ -26,6 +26,7 @@ export interface FailSafeInput {
   fusion: SensorFusionSummary;
   geminiSessionConnected: boolean;
   audioOutputAvailable: boolean;
+  requireWearableSensors?: boolean;
 }
 
 export interface FailSafeEvaluation {
@@ -47,16 +48,18 @@ export class FailSafeManager {
 
   public evaluate(input: FailSafeInput, now = Date.now()): FailSafeEvaluation {
     const faults: FailSafeFaultType[] = [];
+    const requireSensors = input.requireWearableSensors !== false;
 
     if (!input.networkOnline) {
       faults.push('wifi_disconnected');
     }
 
     if (
-      !input.deviceConnected ||
-      input.fusion.forwardStatus === 'unavailable' ||
-      input.fusion.forwardStatus === 'invalid' ||
-      input.fusion.forwardStatus === 'stale'
+      requireSensors &&
+      (!input.deviceConnected ||
+        input.fusion.forwardStatus === 'unavailable' ||
+        input.fusion.forwardStatus === 'invalid' ||
+        input.fusion.forwardStatus === 'stale')
     ) {
       faults.push('sensor_failure');
     }

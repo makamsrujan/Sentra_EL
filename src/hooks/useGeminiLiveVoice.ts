@@ -2,6 +2,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CameraSourceType } from '../types/deviceProtocol';
 import type { SentraMemoryItem } from '../types/sentra';
 import type { LiveVoiceName } from '../lib/firebase';
+import {
+  LatestFrameProcessor,
+  computeAdaptiveStreamParams,
+  type CameraStreamStats,
+} from '../utils/cameraStreamOptimizer';
 
 export type LiveVoiceStatus =
   | 'disconnected'
@@ -19,7 +24,15 @@ export interface LiveVoiceHookOptions {
   captureBrowserSnapshot?: () => Promise<{ dataUrl: string | null; timestamp: number | null }>;
   onMemorySaved?: (item: SentraMemoryItem) => void;
   onHardwareEvent?: (evt: { event: string; distanceCm?: number | null; deviceId?: string; activeDestination?: string | null }) => void;
-  onNavigationEvent?: (evt: { event: 'STARTED' | 'ARRIVED' | 'CANCELLED'; destination?: string | null }) => void;
+  onNavigationEvent?: (evt: {
+    event: 'STARTED' | 'NAVIGATING' | 'HAZARD_STOP' | 'REASSESSING' | 'PAUSED' | 'ARRIVED' | 'CANCELLED';
+    state?: string;
+    destination?: string | null;
+    reason?: string;
+    interruptionCount?: number;
+  }) => void;
+  onFrameCaptured?: (timestampMs: number) => void;
+  onFrameStatsChange?: (stats: CameraStreamStats) => void;
   onTurnComplete?: (turn: { userTranscript: string; assistantTranscript: string }) => void;
 }
 
@@ -75,6 +88,10 @@ export function useGeminiLiveVoice(options: LiveVoiceHookOptions) {
   const nextStartTimeRef = useRef<number>(0);
   const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const videoTimerRef = useRef<number | null>(null);
+  const frameProcessorRef = useRef<LatestFrameProcessor>(new LatestFrameProcessor(4000));
+  const frameSeqRef = useRef(0);
+  const consecutiveFailuresRef = useRef(0);
+  const navigationActiveRef = useRef(false);
 
   const mutedRef = useRef(Boolean(options.muted));
   mutedRef.current = Boolean(options.muted);
@@ -94,6 +111,10 @@ export function useGeminiLiveVoice(options: LiveVoiceHookOptions) {
   onHardwareEventRef.current = options.onHardwareEvent;
   const onNavigationEventRef = useRef(options.onNavigationEvent);
   onNavigationEventRef.current = options.onNavigationEvent;
+  const onFrameCapturedRef = useRef(options.onFrameCaptured);
+  onFrameCapturedRef.current = options.onFrameCaptured;
+  const onFrameStatsChangeRef = useRef(options.onFrameStatsChange);
+  onFrameStatsChangeRef.current = options.onFrameStatsChange;
   const onTurnCompleteRef = useRef(options.onTurnComplete);
   onTurnCompleteRef.current = options.onTurnComplete;
 
@@ -164,9 +185,13 @@ export function useGeminiLiveVoice(options: LiveVoiceHookOptions) {
   const disconnect = useCallback(() => {
     connectionIdRef.current += 1;
     if (videoTimerRef.current !== null) {
-      window.clearInterval(videoTimerRef.current);
+      window.clearTimeout(videoTimerRef.current);
       videoTimerRef.current = null;
     }
+    frameProcessorRef.current.reset();
+    frameSeqRef.current = 0;
+    consecutiveFailuresRef.current = 0;
+    navigationActiveRef.current = false;
     stopPlaybackQueue();
 
     if (processorRef.current) {
@@ -282,20 +307,85 @@ export function useGeminiLiveVoice(options: LiveVoiceHookOptions) {
         source.connect(processor);
         processor.connect(inputCtx.destination);
 
-        // Stream browser video snapshots at max 1 FPS when browser camera is active
-        videoTimerRef.current = window.setInterval(async () => {
-          if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
-          if (cameraSourceRef.current !== 'browser_camera' || !captureSnapshotRef.current) return;
-          try {
-            const snap = await captureSnapshotRef.current();
-            if (snap.dataUrl && snap.dataUrl.includes(',')) {
-              const b64 = snap.dataUrl.split(',')[1];
-              if (b64) {
-                wsRef.current.send(JSON.stringify({ type: 'video', data: b64 }));
+        const runVideoTick = async () => {
+          if (
+            wsRef.current !== ws ||
+            ws.readyState !== WebSocket.OPEN ||
+            connectionId !== connectionIdRef.current
+          ) {
+            return;
+          }
+
+          let captureMs = 0;
+          if (cameraSourceRef.current === 'browser_camera' && captureSnapshotRef.current) {
+            if (ws.bufferedAmount > 128 * 1024) {
+              // Backpressure protection: skip sending when socket queue is backed up
+              consecutiveFailuresRef.current += 1;
+            } else {
+              const startMs = Date.now();
+              try {
+                const snap = await captureSnapshotRef.current();
+                const now = Date.now();
+                captureMs = now - startMs;
+                if (snap.dataUrl && snap.dataUrl.includes(',')) {
+                  const b64 = snap.dataUrl.split(',')[1];
+                  if (b64) {
+                    const mid = Math.floor(b64.length / 2);
+                    const contentHash = `${b64.length}:${b64.slice(0, 48)}:${b64.slice(mid, mid + 48)}:${b64.slice(-48)}`;
+                    const seq = ++frameSeqRef.current;
+                    const captureTs = snap.timestamp ?? now;
+                    const decision = frameProcessorRef.current.ingest(
+                      {
+                        sequence: seq,
+                        captureTimestampMs: captureTs,
+                        receivedTimestampMs: now,
+                        sizeBytes: b64.length,
+                        contentHash,
+                      },
+                      now
+                    );
+                    if (decision.accepted) {
+                      consecutiveFailuresRef.current = 0;
+                      ws.send(
+                        JSON.stringify({
+                          type: 'video',
+                          data: b64,
+                          sequence: seq,
+                          captureTimestampMs: captureTs,
+                        })
+                      );
+                      onFrameCapturedRef.current?.(captureTs);
+                    }
+                    onFrameStatsChangeRef.current?.(frameProcessorRef.current.getStats(now));
+                  } else {
+                    consecutiveFailuresRef.current += 1;
+                  }
+                } else {
+                  consecutiveFailuresRef.current += 1;
+                }
+              } catch {
+                consecutiveFailuresRef.current += 1;
               }
             }
-          } catch {}
-        }, 3000);
+          }
+
+          if (
+            wsRef.current === ws &&
+            ws.readyState === WebSocket.OPEN &&
+            connectionId === connectionIdRef.current
+          ) {
+            const adapted = computeAdaptiveStreamParams({
+              avgUploadLatencyMs: captureMs + (ws.bufferedAmount > 32768 ? 500 : 0),
+              consecutiveFailures: consecutiveFailuresRef.current,
+            });
+            const delay = navigationActiveRef.current
+              ? Math.max(1200, adapted.frameIntervalMs)
+              : Math.max(2500, adapted.frameIntervalMs);
+            videoTimerRef.current = window.setTimeout(runVideoTick, delay);
+          }
+        };
+
+        videoTimerRef.current = window.setTimeout(runVideoTick, 500);
       };
 
       ws.onmessage = (event) => {
@@ -348,6 +438,17 @@ export function useGeminiLiveVoice(options: LiveVoiceHookOptions) {
             return;
           }
           if (msg.type === 'navigation_event') {
+            const evtName = String(msg.event || '').toUpperCase();
+            if (
+              evtName === 'STARTED' ||
+              evtName === 'NAVIGATING' ||
+              evtName === 'REASSESSING' ||
+              evtName === 'HAZARD_STOP'
+            ) {
+              navigationActiveRef.current = true;
+            } else if (evtName === 'ARRIVED' || evtName === 'CANCELLED' || evtName === 'PAUSED') {
+              navigationActiveRef.current = false;
+            }
             onNavigationEventRef.current?.(msg);
             return;
           }
@@ -397,6 +498,19 @@ export function useGeminiLiveVoice(options: LiveVoiceHookOptions) {
     return true;
   }, []);
 
+  const sendNavigationControl = useCallback(
+    (action: 'pause' | 'resume' | 'cancel', reason?: string) => {
+      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return false;
+      wsRef.current.send(JSON.stringify({ type: 'navigation_control', action, reason }));
+      return true;
+    },
+    []
+  );
+
+  const getFrameStreamStats = useCallback(() => {
+    return frameProcessorRef.current.getStats();
+  }, []);
+
   useEffect(() => {
     return () => {
       disconnect();
@@ -414,6 +528,8 @@ export function useGeminiLiveVoice(options: LiveVoiceHookOptions) {
     connect,
     disconnect,
     sendTextTurn,
+    sendNavigationControl,
+    getFrameStreamStats,
     stopPlaybackQueue,
   };
 }

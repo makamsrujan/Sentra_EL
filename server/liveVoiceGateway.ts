@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type http from 'node:http';
 import {
   FunctionDeclaration,
@@ -10,6 +11,9 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { hasAccess, sameOrigin } from './access';
 import { validateJpegBuffer } from './validation';
 import { evaluateSensorFusion } from '../src/utils/sensorFusion';
+import { PersistentNavigationEngine } from '../src/utils/navigationEngine';
+import { evaluatePerceptionConfidence } from '../src/utils/confidencePerception';
+import { LatestFrameProcessor } from '../src/utils/cameraStreamOptimizer';
 import type { DeviceGateway } from './deviceGateway';
 import type { SentraEventStore } from './eventStore';
 import { isGeminiApiKeyConfigured } from './geminiService';
@@ -57,13 +61,13 @@ const sentraLiveTools: FunctionDeclaration[] = [
   {
     name: 'stop_navigation',
     description:
-      'Stops active navigation guidance when the user arrives at the destination or cancels.',
+      'Stops or pauses active navigation guidance when the user arrives at the destination, pauses, or cancels.',
     parameters: {
       type: Type.OBJECT,
       properties: {
         status: {
           type: Type.STRING,
-          description: 'Either "arrived" or "cancelled".',
+          description: 'One of "arrived", "paused", or "cancelled".',
         },
       },
     },
@@ -191,7 +195,10 @@ export function attachLiveVoiceWebSocket(params: {
     const reqUrl = new URL(req.url || '/api/live/voice', 'http://localhost');
     let activeDeviceId = reqUrl.searchParams.get('deviceId')?.trim() || 'ESP32-S3-SENTRA-001';
     let cameraSource = reqUrl.searchParams.get('source')?.trim() || 'browser_camera';
-    let activeNavigationDestination: string | null = null;
+    const navEngine = new PersistentNavigationEngine();
+    const frameProcessor = new LatestFrameProcessor(4000);
+    let browserVideoSeq = 0;
+    let lastInsufficientNoticeAt = 0;
     let lastGuidanceTickAt = 0;
     const requestedVoice = reqUrl.searchParams.get('voice')?.trim() || process.env.SENTRA_LIVE_VOICE || 'Zephyr';
     const voiceName: LiveVoicePersona = (ALLOWED_LIVE_VOICES as readonly string[]).includes(requestedVoice)
@@ -232,6 +239,49 @@ export function attachLiveVoiceWebSocket(params: {
         clientWs.send(JSON.stringify(payload));
       }
     };
+
+    const navUnsubscribe = navEngine.subscribe((snap, transition) => {
+      if (!transition) return;
+      const mappedEvent =
+        transition.from === 'IDLE' && snap.state === 'REASSESSING'
+          ? 'STARTED'
+          : snap.state === 'IDLE'
+          ? 'CANCELLED'
+          : snap.state;
+      sendJson({
+        type: 'navigation_event',
+        event: mappedEvent,
+        state: snap.state,
+        previousState: transition.from,
+        destination: snap.destination,
+        reason: transition.reason,
+        interruptionCount: snap.interruptionCount,
+        timestamp: transition.timestamp,
+      });
+
+      if (
+        transition.from === 'REASSESSING' &&
+        snap.state === 'NAVIGATING' &&
+        snap.destination &&
+        session &&
+        !closed
+      ) {
+        lastGuidanceTickAt = Date.now();
+        session.sendClientContent({
+          turns: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: `[REASSESSMENT CONFIRMED] Fresh visual view confirmed clear for destination "${snap.destination}". Resume concise step-by-step walking guidance.`,
+                },
+              ],
+            },
+          ],
+          turnComplete: true,
+        });
+      }
+    });
 
     try {
       session = await ai.live.connect({
@@ -297,19 +347,14 @@ export function attachLiveVoiceWebSocket(params: {
                 if (call.name === 'start_navigation') {
                   const dest = String(args.destination || '').trim().slice(0, 120);
                   if (dest) {
-                    activeNavigationDestination = dest;
-                    sendJson({
-                      type: 'navigation_event',
-                      event: 'STARTED',
-                      destination: dest,
-                    });
+                    const snap = navEngine.startNavigation(dest, Date.now());
                     return {
                       id: call.id,
                       name: call.name,
                       response: {
                         ok: true,
-                        state: 'REASSESSING',
-                        destination: dest,
+                        state: snap.state,
+                        destination: snap.destination,
                         instruction:
                           'Navigation started. Confirm the immediate path is clear from the latest frame before guiding step by step.',
                       },
@@ -323,18 +368,18 @@ export function attachLiveVoiceWebSocket(params: {
                 }
 
                 if (call.name === 'stop_navigation') {
-                  const navStatus = String(args.status || 'cancelled').toLowerCase() === 'arrived' ? 'ARRIVED' : 'CANCELLED';
-                  const prevDest = activeNavigationDestination;
-                  activeNavigationDestination = null;
-                  sendJson({
-                    type: 'navigation_event',
-                    event: navStatus,
-                    destination: prevDest,
-                  });
+                  const rawStatus = String(args.status || 'cancelled').toLowerCase();
+                  const prevDest = navEngine.getSnapshot().destination;
+                  const snap =
+                    rawStatus === 'arrived'
+                      ? navEngine.markArrived()
+                      : rawStatus === 'paused'
+                      ? navEngine.pause('Paused by assistant')
+                      : navEngine.cancel();
                   return {
                     id: call.id,
                     name: call.name,
-                    response: { ok: true, state: navStatus, previousDestination: prevDest },
+                    response: { ok: true, state: snap.state, previousDestination: prevDest },
                   };
                 }
 
@@ -450,6 +495,7 @@ export function attachLiveVoiceWebSocket(params: {
       });
 
     } catch (err: any) {
+      navUnsubscribe();
       sendJson({
         type: 'error',
         code: 'LIVE_CONNECT_FAILED',
@@ -459,11 +505,89 @@ export function attachLiveVoiceWebSocket(params: {
       return;
     }
 
-    // Periodic hardware sync: forward fresh OV2640 frames (<= 1 FPS) and critical ToF hazards
+    // Periodic closed-loop hardware + perception sync
     const hwTimer = setInterval(() => {
       if (closed || !session) return;
+      const now = Date.now();
       const dev = params.gateway.getLiveState(activeDeviceId);
-      const fusion = evaluateSensorFusion(dev);
+      const fusion = evaluateSensorFusion(dev, now);
+
+      let latestWearable: ReturnType<typeof params.gateway.getLatestFrame> | null = null;
+      if (cameraSource === 'esp32_camera') {
+        latestWearable = params.gateway.getLatestFrame(activeDeviceId, { excludeSimulator: true });
+        const framePushIntervalMs = navEngine.getSnapshot().destination ? 1200 : 3000;
+        if (
+          latestWearable.available &&
+          latestWearable.cameraConnected &&
+          latestWearable.frame &&
+          !latestWearable.stale &&
+          latestWearable.frame.receivedAt > lastPushedWearableFrameAt
+        ) {
+          const frameHash = crypto.createHash('sha1').update(latestWearable.frame.buffer).digest('hex');
+          const decision = frameProcessor.ingest(
+            {
+              sequence: latestWearable.frame.sequence,
+              captureTimestampMs: latestWearable.frame.receivedAt,
+              receivedTimestampMs: now,
+              sizeBytes: latestWearable.frame.sizeBytes,
+              contentHash: frameHash,
+            },
+            now
+          );
+          lastPushedWearableFrameAt = latestWearable.frame.receivedAt;
+          if (decision.accepted && now - lastVideoSentAt >= framePushIntervalMs) {
+            lastVideoSentAt = now;
+            session.sendRealtimeInput({
+              video: {
+                data: latestWearable.frame.buffer.toString('base64'),
+                mimeType: 'image/jpeg',
+              },
+            });
+          }
+        }
+      }
+
+      let effectiveCameraStatus = fusion.cameraStatus;
+      let effectiveFrameAgeMs: number | null = dev?.frameAgeMs ?? null;
+      let latestFrameTimestamp: number | null = dev?.frameTimestamp ?? null;
+
+      if (cameraSource === 'browser_camera') {
+        const latestFresh = frameProcessor.getLatestFreshFrame(now);
+        effectiveCameraStatus = latestFresh.fresh
+          ? 'valid'
+          : latestFresh.ageMs !== null
+          ? 'stale'
+          : 'unavailable';
+        effectiveFrameAgeMs = latestFresh.ageMs;
+        latestFrameTimestamp = latestFresh.frame?.captureTimestampMs ?? null;
+      } else if (cameraSource === 'esp32_camera' && latestWearable) {
+        effectiveCameraStatus =
+          latestWearable.available && latestWearable.cameraConnected && !latestWearable.stale
+            ? 'valid'
+            : fusion.cameraStatus;
+        effectiveFrameAgeMs = latestWearable.ageMs;
+        latestFrameTimestamp = latestWearable.frame?.receivedAt ?? null;
+      }
+
+      const confidence = evaluatePerceptionConfidence({
+        fusion: { ...fusion, cameraStatus: effectiveCameraStatus },
+        frameAgeMs: effectiveFrameAgeMs,
+        maxFreshFrameAgeMs: 4000,
+      });
+
+      const hazardReason =
+        fusion.forwardObstruction === 'critical' && fusion.forwardDistanceCm !== null
+          ? `Obstacle at ${Math.round(fusion.forwardDistanceCm)} cm`
+          : null;
+
+      const navSnap = navEngine.updatePerception({
+        now,
+        hazardLevel: fusion.forwardObstruction,
+        hazardReason,
+        visualFresh: effectiveCameraStatus === 'valid',
+        frameTimestamp: latestFrameTimestamp,
+        allowDirectionalGuidance: confidence.allowDirectionalGuidance,
+      });
 
       if (
         dev?.connected &&
@@ -478,9 +602,9 @@ export function attachLiveVoiceWebSocket(params: {
           event: 'PROXIMITY_CRITICAL',
           distanceCm: fusion.forwardDistanceCm,
           deviceId: activeDeviceId,
-          activeDestination: activeNavigationDestination,
+          activeDestination: navSnap.destination,
         });
-        if (activeNavigationDestination) {
+        if (navSnap.destination) {
           const distLabel =
             fusion.forwardDistanceCm !== null ? `${Math.round(fusion.forwardDistanceCm)} cm` : 'close range';
           session.sendClientContent({
@@ -489,7 +613,7 @@ export function attachLiveVoiceWebSocket(params: {
                 role: 'user',
                 parts: [
                   {
-                    text: `[URGENT OBSTACLE STOP] Forward distance sensor detected an obstacle at ${distLabel} while guiding the user to "${activeNavigationDestination}". Immediately tell the user to stop, pause directional instructions, and reassess with a fresh camera frame before resuming.`,
+                    text: `[URGENT OBSTACLE STOP] Forward distance sensor detected an obstacle at ${distLabel} while guiding the user to "${navSnap.destination}". Immediately tell the user to stop, pause directional instructions, and reassess with a fresh camera frame before resuming.`,
                   },
                 ],
               },
@@ -499,41 +623,41 @@ export function attachLiveVoiceWebSocket(params: {
         }
       }
 
-      if (cameraSource === 'esp32_camera') {
-        const latest = params.gateway.getLatestFrame(activeDeviceId, { excludeSimulator: true });
-        const now = Date.now();
-        const framePushIntervalMs = activeNavigationDestination ? 1200 : 3000;
+      if (navSnap.destination) {
         if (
-          latest.available &&
-          latest.cameraConnected &&
-          latest.frame &&
-          !latest.stale &&
-          latest.frame.receivedAt > lastPushedWearableFrameAt &&
-          now - lastVideoSentAt >= framePushIntervalMs
+          navSnap.state === 'NAVIGATING' &&
+          confidence.allowDirectionalGuidance &&
+          now - lastGuidanceTickAt >= 4500
         ) {
-          lastPushedWearableFrameAt = latest.frame.receivedAt;
-          lastVideoSentAt = now;
-          session.sendRealtimeInput({
-            video: {
-              data: latest.frame.buffer.toString('base64'),
-              mimeType: 'image/jpeg',
-            },
-          });
-        }
-      }
-      if (activeNavigationDestination) {
-        const now = Date.now();
-        const CONTINUOUS_GUIDANCE_INTERVAL_MS = 4500;
-        if (now - lastGuidanceTickAt >= CONTINUOUS_GUIDANCE_INTERVAL_MS) {
           lastGuidanceTickAt = now;
-          const sensorContext = `[LIVE SENSOR SNAPSHOT] ${fusion.summaryText} | Obstruction: ${fusion.forwardObstruction} | Connected: ${fusion.deviceConnected ? 'yes' : 'no'}`;
+          const sensorContext = `[LIVE SENSOR SNAPSHOT] ${fusion.summaryText} | Obstruction: ${fusion.forwardObstruction} | Confidence: ${confidence.score} (${confidence.tier}) | Connected: ${fusion.deviceConnected ? 'yes' : 'no'}`;
           session.sendClientContent({
             turns: [
               {
                 role: 'user',
                 parts: [
                   {
-                    text: `[CONTINUOUS WALKING GUIDANCE TICK] Destination: "${activeNavigationDestination}". ${sensorContext}. Give 1 short, calm live walking update based strictly on the latest camera frame and sensor readings: report any real-time obstacle or confirm the next safe step. If arrived, call stop_navigation.`,
+                    text: `[CONTINUOUS WALKING GUIDANCE TICK] Destination: "${navSnap.destination}". ${sensorContext}. Give 1 short, calm live walking update based strictly on the latest camera frame and sensor readings: report any real-time obstacle or confirm the next safe step. If arrived, call stop_navigation.`,
+                  },
+                ],
+              },
+            ],
+            turnComplete: true,
+          });
+        } else if (
+          navSnap.state === 'REASSESSING' &&
+          !confidence.allowDirectionalGuidance &&
+          now - lastInsufficientNoticeAt >= 8000
+        ) {
+          lastInsufficientNoticeAt = now;
+          const reasonSummary = confidence.reasons.join(' ') || 'Fresh clear visual information unavailable.';
+          session.sendClientContent({
+            turns: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: `[PERCEPTION CONFIDENCE INSUFFICIENT] Destination: "${navSnap.destination}". ${reasonSummary} Do NOT give directional instructions; briefly ask the user to pause until fresh visual confirmation arrives.`,
                   },
                 ],
               },
@@ -554,11 +678,27 @@ export function attachLiveVoiceWebSocket(params: {
           deviceId?: string;
           source?: string;
           memories?: unknown;
+          sequence?: number;
+          captureTimestampMs?: number;
+          action?: string;
+          reason?: string;
         };
 
         if (msg.type === 'memory_context' && Array.isArray(msg.memories)) {
           browserMemories = msg.memories.slice(0, 100).filter((item: any) => item && typeof item.label === 'string' && typeof item.note === 'string')
             .map((item: any) => ({ label: item.label.slice(0, 120), note: item.note.slice(0, 1000), room: typeof item.room === 'string' ? item.room.slice(0, 80) : '' }));
+          return;
+        }
+
+        if (msg.type === 'navigation_control') {
+          const action = String(msg.action || '').toLowerCase();
+          if (action === 'pause') {
+            navEngine.pause(typeof msg.reason === 'string' && msg.reason.trim() ? msg.reason.trim() : 'Paused by client fail-safe');
+          } else if (action === 'resume') {
+            navEngine.resume();
+          } else if (action === 'cancel') {
+            navEngine.cancel();
+          }
           return;
         }
 
@@ -571,7 +711,29 @@ export function attachLiveVoiceWebSocket(params: {
 
         if (msg.type === 'video' && typeof msg.data === 'string' && msg.data.length > 0) {
           const now = Date.now();
-          const minVideoIntervalMs = activeNavigationDestination ? 1500 : 2900;
+          const contentHash = crypto.createHash('sha1').update(msg.data).digest('hex');
+          const seq =
+            typeof msg.sequence === 'number' && Number.isInteger(msg.sequence) && msg.sequence > 0
+              ? msg.sequence
+              : ++browserVideoSeq;
+          const captureTs =
+            typeof msg.captureTimestampMs === 'number' && Number.isFinite(msg.captureTimestampMs)
+              ? msg.captureTimestampMs
+              : now;
+          const decision = frameProcessor.ingest(
+            {
+              sequence: seq,
+              captureTimestampMs: captureTs,
+              receivedTimestampMs: now,
+              sizeBytes: msg.data.length,
+              contentHash,
+            },
+            now
+          );
+          if (!decision.accepted) {
+            return;
+          }
+          const minVideoIntervalMs = navEngine.getSnapshot().destination ? 1200 : 2900;
           if (now - lastVideoSentAt >= minVideoIntervalMs) {
             lastVideoSentAt = now;
             session.sendRealtimeInput({
@@ -584,18 +746,22 @@ export function attachLiveVoiceWebSocket(params: {
         if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
           const dev = params.gateway.getLiveState(activeDeviceId);
           const fusion = evaluateSensorFusion(dev);
-          const sensorContext = `[LIVE SENSOR SNAPSHOT] ${fusion.summaryText} | Obstruction: ${fusion.forwardObstruction} | Connected: ${fusion.deviceConnected ? 'yes' : 'no'}`;
+          const navState = navEngine.getSnapshot().state;
+          const sensorContext = `[LIVE SENSOR SNAPSHOT] ${fusion.summaryText} | Obstruction: ${fusion.forwardObstruction} | NavState: ${navState} | Connected: ${fusion.deviceConnected ? 'yes' : 'no'}`;
           session.sendRealtimeInput({ text: `${sensorContext}\nUser request: ${msg.text.trim()}` });
           return;
         }
 
         if (msg.type === 'set_source') {
-          if (typeof msg.deviceId === 'string' && msg.deviceId.trim()) {
-            activeDeviceId = msg.deviceId.trim();
+          const nextDeviceId = typeof msg.deviceId === 'string' && msg.deviceId.trim() ? msg.deviceId.trim() : activeDeviceId;
+          const nextSource = typeof msg.source === 'string' ? msg.source : cameraSource;
+          if (nextDeviceId !== activeDeviceId || nextSource !== cameraSource) {
+            frameProcessor.reset();
+            browserVideoSeq = 0;
+            lastPushedWearableFrameAt = 0;
           }
-          if (typeof msg.source === 'string') {
-            cameraSource = msg.source;
-          }
+          activeDeviceId = nextDeviceId;
+          cameraSource = nextSource;
           const dev = params.gateway.getLiveState(activeDeviceId);
           sendJson({
             type: 'hardware_state',
@@ -612,6 +778,7 @@ export function attachLiveVoiceWebSocket(params: {
     clientWs.on('close', () => {
       closed = true;
       clearInterval(hwTimer);
+      navUnsubscribe();
       try {
         session?.close();
       } catch {}

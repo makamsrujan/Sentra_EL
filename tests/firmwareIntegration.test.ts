@@ -94,7 +94,7 @@ describe('ESP32-S3 C Firmware Pre-Hardware Suite & Express Backend Contract', ()
     );
 
     const normalOut = execFileSync(binPath, [], { cwd: rootDir, encoding: 'utf8' });
-    expect(normalOut).toContain('all 14 ESP32-S3 firmware pre-hardware unit tests passed');
+    expect(normalOut).toContain('all 15 ESP32-S3 firmware pre-hardware unit tests passed');
 
     // Verify separate disabled-by-default discrete audio profile (INMP441 + MAX98357A) passes compile-time pin conflict guards
     const audioBinPath = path.join(tmpDir, 'sentra_fw_audio_test');
@@ -125,7 +125,7 @@ describe('ESP32-S3 C Firmware Pre-Hardware Suite & Express Backend Contract', ()
       { cwd: rootDir, stdio: 'pipe' }
     );
     const audioOut = execFileSync(audioBinPath, [], { cwd: rootDir, encoding: 'utf8' });
-    expect(audioOut).toContain('all 14 ESP32-S3 firmware pre-hardware unit tests passed');
+    expect(audioOut).toContain('all 15 ESP32-S3 firmware pre-hardware unit tests passed');
 
     // Verify separate ESP32-CAM sender pure-C helper logic
     const camBinPath = path.join(tmpDir, 'sentra_cam_test');
@@ -144,7 +144,7 @@ describe('ESP32-S3 C Firmware Pre-Hardware Suite & Express Backend Contract', ()
       { cwd: rootDir, stdio: 'pipe' }
     );
     const camOut = execFileSync(camBinPath, [], { cwd: rootDir, encoding: 'utf8' });
-    expect(camOut).toContain('all 5 ESP32-CAM sender host unit tests passed');
+    expect(camOut).toContain('all 6 ESP32-CAM sender host unit tests passed');
 
     const dumpOut = execFileSync(binPath, ['--dump-json'], { cwd: rootDir, encoding: 'utf8' });
     const validMatch = dumpOut.match(/^JSON_VALID=(.+)$/m);

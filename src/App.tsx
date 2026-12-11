@@ -48,10 +48,13 @@ import {
 import { useFirebase } from './contexts/FirebaseContext';
 import { useGeminiLiveVoice } from './hooks/useGeminiLiveVoice';
 import type { LiveVoiceName } from './lib/firebase';
-import { PersistentNavigationEngine } from './utils/navigationEngine';
+import { PersistentNavigationEngine, type NavigationSnapshot } from './utils/navigationEngine';
 import { PriorityAudioManager } from './utils/priorityAudio';
 import { researchLogger } from './utils/researchLogger';
 import { evaluateSensorFusion } from './utils/sensorFusion';
+import { FailSafeManager, type FailSafeEvaluation } from './utils/failSafeManager';
+import { evaluatePerceptionConfidence } from './utils/confidencePerception';
+import { type CameraStreamStats } from './utils/cameraStreamOptimizer';
 import {
   Mic,
   MicOff,
@@ -955,13 +958,73 @@ export default function App() {
   if (!navigationEngineRef.current) {
     navigationEngineRef.current = new PersistentNavigationEngine();
   }
+  const failSafeRef = useRef<FailSafeManager | null>(null);
+  if (!failSafeRef.current) {
+    failSafeRef.current = new FailSafeManager(15000);
+  }
+  const [navSnapshot, setNavSnapshot] = useState<NavigationSnapshot>(() =>
+    navigationEngineRef.current!.getSnapshot()
+  );
+  const [failSafeStatus, setFailSafeStatus] = useState<FailSafeEvaluation | null>(null);
+  const [frameStreamStats, setFrameStreamStats] = useState<CameraStreamStats | null>(null);
+
   const liveVoiceStopPlaybackRef = useRef<(() => void) | null>(null);
+  const sendNavControlRef = useRef<
+    ((action: 'pause' | 'resume' | 'cancel', reason?: string) => boolean) | null
+  >(null);
+  const latestBrowserFrameAtRef = useRef<number | null>(null);
+  const liveVoiceWasConnectedRef = useRef(false);
+  const hardwareWasConnectedRef = useRef(false);
+  const isOnlineRef = useRef(isOnline);
+  isOnlineRef.current = isOnline;
+
   const priorityAudioRef = useRef<PriorityAudioManager | null>(null);
   if (!priorityAudioRef.current) {
     priorityAudioRef.current = new PriorityAudioManager({
       interruptGeminiAudio: () => liveVoiceStopPlaybackRef.current?.(),
+      onDispatched: (req, result) => {
+        researchLogger.record({
+          recordedAtMs: req.now ?? Date.now(),
+          eventType: 'audio_warning',
+          sensorTimestampMs: activeDeviceRef.current?.lastTelemetryAt ?? null,
+          cameraFrameAgeMs: activeDeviceRef.current?.frameAgeMs ?? null,
+          hazardDetectionLatencyMs: null,
+          audioWarningLatencyMs: result.latencyMs,
+          falseAlert: false,
+          navigationInterruption: req.priority === 'emergency' || req.priority === 'safety',
+          navigationState: navigationEngineRef.current?.getSnapshot().state ?? null,
+          notes: `[${req.priority}] ${req.text}`,
+        });
+      },
     });
   }
+
+  useEffect(() => {
+    const nav = navigationEngineRef.current;
+    if (!nav) return;
+    setNavSnapshot(nav.getSnapshot());
+    return nav.subscribe((snap, transition) => {
+      setNavSnapshot(snap);
+      if (transition) {
+        const isInterruption =
+          transition.to === 'HAZARD_STOP' ||
+          transition.to === 'PAUSED' ||
+          (transition.from === 'NAVIGATING' && transition.to === 'REASSESSING');
+        researchLogger.record({
+          recordedAtMs: transition.timestamp,
+          eventType: isInterruption ? 'navigation_interruption' : 'sensor_tick',
+          sensorTimestampMs: activeDeviceRef.current?.lastTelemetryAt ?? null,
+          cameraFrameAgeMs: activeDeviceRef.current?.frameAgeMs ?? null,
+          hazardDetectionLatencyMs: null,
+          audioWarningLatencyMs: null,
+          falseAlert: false,
+          navigationInterruption: isInterruption,
+          navigationState: snap.state,
+          notes: `${transition.from} -> ${transition.to}: ${transition.reason}`,
+        });
+      }
+    });
+  }, []);
 
   const liveVoice = useGeminiLiveVoice({
     memories,
@@ -974,6 +1037,12 @@ export default function App() {
       const snap = await cameraRef.current?.captureSnapshot();
       return { dataUrl: snap?.dataUrl ?? null, timestamp: snap?.timestamp ?? null };
     },
+    onFrameCaptured: (timestampMs) => {
+      latestBrowserFrameAtRef.current = timestampMs;
+    },
+    onFrameStatsChange: (stats) => {
+      setFrameStreamStats(stats);
+    },
     onMemorySaved: (item) => {
       saveMemoriesLocally([item, ...memoriesRef.current.filter((m) => m.id !== item.id)]);
       if (firebase.user) {
@@ -983,11 +1052,41 @@ export default function App() {
     onNavigationEvent: (evt) => {
       const nav = navigationEngineRef.current;
       if (!nav) return;
-      if (evt.event === 'STARTED' && evt.destination) {
+      const evtName = String(evt.event || '').toUpperCase();
+      if (evtName === 'STARTED' && evt.destination) {
         nav.startNavigation(evt.destination);
-      } else if (evt.event === 'ARRIVED') {
+      } else if (evtName === 'PAUSED') {
+        nav.pause(evt.reason || 'Paused');
+      } else if (evtName === 'HAZARD_STOP') {
+        nav.updatePerception({
+          hazardLevel: 'critical',
+          hazardReason: evt.reason || 'Obstacle detected',
+          visualFresh: false,
+          frameTimestamp: null,
+          allowDirectionalGuidance: false,
+        });
+      } else if (evtName === 'REASSESSING') {
+        if (nav.getSnapshot().state === 'IDLE' && evt.destination) {
+          nav.startNavigation(evt.destination);
+        } else {
+          nav.resume();
+        }
+      } else if (evtName === 'NAVIGATING') {
+        const snap = nav.getSnapshot();
+        const ts = Date.now();
+        if (snap.state === 'IDLE' && evt.destination) {
+          nav.startNavigation(evt.destination, ts);
+        }
+        nav.updatePerception({
+          now: ts,
+          hazardLevel: 'none_detected',
+          visualFresh: true,
+          frameTimestamp: ts,
+          allowDirectionalGuidance: true,
+        });
+      } else if (evtName === 'ARRIVED') {
         nav.markArrived();
-      } else if (evt.event === 'CANCELLED') {
+      } else if (evtName === 'CANCELLED') {
         nav.cancel();
       }
     },
@@ -1050,8 +1149,195 @@ export default function App() {
   });
 
   liveVoiceStopPlaybackRef.current = liveVoice.stopPlaybackQueue;
+  sendNavControlRef.current = liveVoice.sendNavigationControl;
   liveVoiceConnectRef.current = liveVoice.connect;
   liveVoiceStatusRef.current = liveVoice.status;
+
+  useEffect(() => {
+    if (liveVoice.status === 'connected') {
+      liveVoiceWasConnectedRef.current = true;
+    }
+  }, [liveVoice.status]);
+
+  useEffect(() => {
+    if (activeDevice?.connected) {
+      hardwareWasConnectedRef.current = true;
+    }
+  }, [activeDevice?.connected]);
+
+  // Continuous 1-second closed-loop fail-safe, navigation state sync, and local proximity fallback
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      const nav = navigationEngineRef.current;
+      const failSafe = failSafeRef.current;
+      if (!nav || !failSafe) return;
+
+      const dev = activeDeviceRef.current;
+      const fusion = evaluateSensorFusion(dev, now);
+      const source = settingsRef.current.cameraSource;
+
+      let effectiveCameraStatus = fusion.cameraStatus;
+      let effectiveFrameAgeMs: number | null = dev?.frameAgeMs ?? null;
+      let latestFrameTimestamp: number | null = dev?.frameTimestamp ?? null;
+
+      if (source === 'browser_camera') {
+        const latestAt = latestBrowserFrameAtRef.current;
+        if (!isCameraReadyRef.current) {
+          effectiveCameraStatus = 'unavailable';
+          effectiveFrameAgeMs = null;
+          latestFrameTimestamp = null;
+        } else if (latestAt !== null) {
+          const age = Math.max(0, now - latestAt);
+          effectiveFrameAgeMs = age;
+          effectiveCameraStatus = age <= 4000 ? 'valid' : 'stale';
+          latestFrameTimestamp = latestAt;
+        } else {
+          // Camera active in browser; allow local perception confidence until frame stream stamps arrive
+          effectiveCameraStatus = 'valid';
+          effectiveFrameAgeMs = 0;
+          latestFrameTimestamp = now;
+        }
+      }
+
+      const effectiveFusion = {
+        ...fusion,
+        cameraStatus: effectiveCameraStatus,
+      };
+
+      const confidence = evaluatePerceptionConfidence({
+        fusion: effectiveFusion,
+        frameAgeMs: effectiveFrameAgeMs,
+        maxFreshFrameAgeMs: 4000,
+      });
+
+      const currentNavState = nav.getSnapshot().state;
+      const sessionActive =
+        (currentNavState !== 'IDLE' && currentNavState !== 'ARRIVED') ||
+        !isOnlineRef.current ||
+        liveVoiceWasConnectedRef.current ||
+        hardwareWasConnectedRef.current;
+
+      let fsSuspend = false;
+      let fsReason: string | null = null;
+
+      if (sessionActive) {
+        const fsEval = failSafe.evaluate(
+          {
+            networkOnline: isOnlineRef.current,
+            deviceConnected: Boolean(dev?.connected),
+            fusion: effectiveFusion,
+            geminiSessionConnected: liveVoiceStatusRef.current === 'connected',
+            audioOutputAvailable:
+              !settingsRef.current.voiceMuted && settingsRef.current.voiceVolume > 0.01,
+            requireWearableSensors:
+              source === 'esp32_camera' || hardwareWasConnectedRef.current,
+          },
+          now
+        );
+
+        fsSuspend = fsEval.suspendNavigation;
+        fsReason = fsEval.announcement;
+
+        setFailSafeStatus((prev) => {
+          const prevKey = prev ? prev.activeFaults.join(',') : '';
+          const nextKey = fsEval.activeFaults.join(',');
+          if (
+            prev &&
+            prev.degraded === fsEval.degraded &&
+            prev.suspendNavigation === fsEval.suspendNavigation &&
+            prev.localProximityWarningsAvailable === fsEval.localProximityWarningsAvailable &&
+            prevKey === nextKey
+          ) {
+            return prev;
+          }
+          return fsEval;
+        });
+
+        if (fsEval.degraded && fsEval.announcement) {
+          const audioResult = priorityAudioRef.current?.dispatch({
+            text: fsEval.announcement,
+            priority: 'safety',
+            dedupeKey: `failsafe:${fsEval.activeFaults.join(',')}`,
+            cooldownMs: 15000,
+            now,
+          });
+          researchLogger.record({
+            recordedAtMs: now,
+            eventType: 'fail_safe_triggered',
+            sensorTimestampMs: dev?.lastTelemetryAt ?? null,
+            cameraFrameAgeMs: effectiveFrameAgeMs,
+            hazardDetectionLatencyMs: null,
+            audioWarningLatencyMs: audioResult?.latencyMs ?? null,
+            falseAlert: false,
+            navigationInterruption: fsEval.suspendNavigation && currentNavState !== 'IDLE',
+            navigationState: currentNavState,
+            notes: `Faults=[${fsEval.activeFaults.join(',')}] ${fsEval.announcement}`,
+          });
+
+          if (
+            fsEval.suspendNavigation &&
+            (currentNavState === 'NAVIGATING' || currentNavState === 'REASSESSING')
+          ) {
+            sendNavControlRef.current?.('pause', fsEval.announcement);
+          }
+        }
+      }
+
+      // Local proximity warning fallback whenever Gemini Live is disconnected but wearable telemetry + audio remain available
+      if (
+        liveVoiceStatusRef.current !== 'connected' &&
+        fusion.deviceConnected &&
+        fusion.forwardStatus === 'valid' &&
+        fusion.forwardObstruction === 'critical'
+      ) {
+        const distText =
+          fusion.forwardDistanceCm !== null
+            ? `${Math.round(fusion.forwardDistanceCm)} centimeters`
+            : 'close range';
+        const audioResult = priorityAudioRef.current?.dispatch({
+          text: `Stop! Obstacle ahead at ${distText}.`,
+          priority: 'emergency',
+          dedupeKey: 'local-proximity-critical',
+          playLocalChime: true,
+          now,
+        });
+        if (audioResult?.dispatched) {
+          researchLogger.record({
+            recordedAtMs: now,
+            eventType: 'hazard_detected',
+            sensorTimestampMs: dev?.lastTelemetryAt ?? null,
+            cameraFrameAgeMs: effectiveFrameAgeMs,
+            hazardDetectionLatencyMs:
+              dev?.lastTelemetryAt != null ? Math.max(0, now - dev.lastTelemetryAt) : null,
+            audioWarningLatencyMs: audioResult.latencyMs,
+            falseAlert: false,
+            navigationInterruption: currentNavState !== 'IDLE',
+            navigationState: currentNavState,
+            notes: `Local fail-safe proximity alert at ${distText}`,
+          });
+        }
+      }
+
+      nav.updatePerception({
+        now,
+        hazardLevel: fusion.forwardObstruction,
+        hazardReason:
+          fusion.forwardObstruction === 'critical' && fusion.forwardDistanceCm !== null
+            ? `Obstacle at ${Math.round(fusion.forwardDistanceCm)} cm`
+            : null,
+        visualFresh: effectiveCameraStatus === 'valid',
+        frameTimestamp: latestFrameTimestamp,
+        allowDirectionalGuidance: confidence.allowDirectionalGuidance,
+        failSafeSuspended: fsSuspend,
+        failSafeReason: fsReason,
+      });
+    }, 1000);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, []);
 
   const pendingLivePromptRef = useRef<string | null>(null);
   useEffect(() => {
@@ -1084,6 +1370,7 @@ export default function App() {
 
   const handleToggleLiveVoice = useCallback(async () => {
     if (liveVoice.status === 'connected' || liveVoice.status === 'connecting') {
+      liveVoiceWasConnectedRef.current = false;
       liveVoice.disconnect();
       return;
     }
@@ -1855,6 +2142,9 @@ export default function App() {
               onStopMicTest={voice.stopMicTest}
               onToggleWakeWord={handleToggleWakeWord}
               onRestartMicrophone={voice.restartMicrophone}
+              navigationSnapshot={navSnapshot}
+              failSafeStatus={failSafeStatus}
+              frameStreamStats={frameStreamStats}
               onDeviceRegistered={(deviceId) => {
                 updateSettings({ ...settings, selectedWearableDeviceId: deviceId });
                 refreshAnalytics(null);

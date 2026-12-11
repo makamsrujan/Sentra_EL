@@ -70,12 +70,35 @@ static void test_ai_thinker_candidate_pins(void) {
     assert(CAM_PIN_PCLK == 22);
 }
 
+static void test_adaptive_stream_params(void) {
+    sentra_cam_stream_params_t high = sentra_cam_adapt_stream_params(120U, 0U);
+    assert(high.jpeg_quality == 12U);
+    assert(high.frame_interval_ms == 600U);
+
+    sentra_cam_stream_params_t med_rtt = sentra_cam_adapt_stream_params(450U, 0U);
+    assert(med_rtt.jpeg_quality == 18U);
+    assert(med_rtt.frame_interval_ms == 1200U);
+
+    sentra_cam_stream_params_t med_fail = sentra_cam_adapt_stream_params(100U, 1U);
+    assert(med_fail.jpeg_quality == 18U);
+    assert(med_fail.frame_interval_ms == 1200U);
+
+    sentra_cam_stream_params_t low_rtt = sentra_cam_adapt_stream_params(950U, 0U);
+    assert(low_rtt.jpeg_quality == 26U);
+    assert(low_rtt.frame_interval_ms == 2000U);
+
+    sentra_cam_stream_params_t low_fail = sentra_cam_adapt_stream_params(100U, 3U);
+    assert(low_fail.jpeg_quality == 26U);
+    assert(low_fail.frame_interval_ms == 2000U);
+}
+
 int main(void) {
     test_boot_session_format();
     test_frame_url_builder();
     test_jpeg_validation();
     test_bounded_retry_backoff();
     test_ai_thinker_candidate_pins();
-    printf("PASS: all 5 ESP32-CAM sender host unit tests passed.\n");
+    test_adaptive_stream_params();
+    printf("PASS: all 6 ESP32-CAM sender host unit tests passed.\n");
     return 0;
 }

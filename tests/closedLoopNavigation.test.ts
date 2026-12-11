@@ -275,6 +275,143 @@ describe('Closed-Loop Assistive Navigation Upgrade', () => {
       expect(res.localProximityWarningsAvailable).toBe(true);
       expect(res.announcement).toContain('Local proximity warnings remain active');
     });
+
+    it('supports browser-only fail-safe evaluation without false sensor_failure while still catching network/camera/Gemini drops', () => {
+      const failSafe = new FailSafeManager(10_000);
+      const browserNominal = failSafe.evaluate(
+        {
+          networkOnline: true,
+          deviceConnected: false,
+          fusion: makeHealthyFusion({
+            deviceConnected: false,
+            forwardStatus: 'unavailable',
+            forwardDistanceCm: null,
+            imuStatus: 'unavailable',
+            cameraStatus: 'valid',
+          }),
+          geminiSessionConnected: true,
+          audioOutputAvailable: true,
+          requireWearableSensors: false,
+        },
+        1000
+      );
+      expect(browserNominal.degraded).toBe(false);
+      expect(browserNominal.activeFaults).toEqual([]);
+      expect(browserNominal.suspendNavigation).toBe(false);
+
+      const browserCamFail = failSafe.evaluate(
+        {
+          networkOnline: false,
+          deviceConnected: false,
+          fusion: makeHealthyFusion({
+            deviceConnected: false,
+            forwardStatus: 'unavailable',
+            cameraStatus: 'unavailable',
+          }),
+          geminiSessionConnected: false,
+          audioOutputAvailable: true,
+          requireWearableSensors: false,
+        },
+        2000
+      );
+      expect(browserCamFail.degraded).toBe(true);
+      expect(browserCamFail.activeFaults).not.toContain('sensor_failure');
+      expect(browserCamFail.activeFaults).toEqual([
+        'wifi_disconnected',
+        'camera_failure',
+        'gemini_disconnected',
+      ]);
+      expect(browserCamFail.suspendNavigation).toBe(true);
+    });
+
+    it('runs end-to-end closed-loop frame freshness, perception confidence, and 6-state navigation cycle', () => {
+      const proc = new LatestFrameProcessor(2000);
+      const nav = new PersistentNavigationEngine();
+
+      // 1. Start navigation -> REASSESSING (never assumes unobserved path is safe)
+      let snap = nav.startNavigation('Main Exit', 1000);
+      expect(snap.state).toBe('REASSESSING');
+
+      // 2. Fresh frame arrives after startNavigation -> confidence allows NAVIGATING
+      const ingest1 = proc.ingest(
+        { sequence: 1, captureTimestampMs: 1100, receivedTimestampMs: 1120, sizeBytes: 800, contentHash: 'f1' },
+        1150
+      );
+      expect(ingest1.accepted).toBe(true);
+      let latest = proc.getLatestFreshFrame(1200);
+      let conf = evaluatePerceptionConfidence({
+        fusion: makeHealthyFusion({ cameraStatus: latest.fresh ? 'valid' : 'stale' }),
+        frameAgeMs: latest.ageMs,
+        maxFreshFrameAgeMs: 2000,
+      });
+      snap = nav.updatePerception({
+        now: 1200,
+        hazardLevel: 'none_detected',
+        visualFresh: latest.fresh,
+        frameTimestamp: latest.frame?.captureTimestampMs ?? null,
+        allowDirectionalGuidance: conf.allowDirectionalGuidance,
+      });
+      expect(snap.state).toBe('NAVIGATING');
+
+      // 3. Frame becomes stale -> NAVIGATING suspends into REASSESSING
+      latest = proc.getLatestFreshFrame(5000);
+      conf = evaluatePerceptionConfidence({
+        fusion: makeHealthyFusion({ cameraStatus: latest.fresh ? 'valid' : 'stale' }),
+        frameAgeMs: latest.ageMs,
+        maxFreshFrameAgeMs: 2000,
+      });
+      expect(conf.allowDirectionalGuidance).toBe(false);
+      snap = nav.updatePerception({
+        now: 5000,
+        hazardLevel: 'none_detected',
+        visualFresh: latest.fresh,
+        frameTimestamp: latest.frame?.captureTimestampMs ?? null,
+        allowDirectionalGuidance: conf.allowDirectionalGuidance,
+      });
+      expect(snap.state).toBe('REASSESSING');
+
+      // 4. Critical ToF obstacle -> HAZARD_STOP preserving destination
+      snap = nav.updatePerception({
+        now: 5200,
+        hazardLevel: 'critical',
+        hazardReason: 'Obstacle at 30 cm',
+        visualFresh: true,
+        frameTimestamp: 5150,
+        allowDirectionalGuidance: false,
+      });
+      expect(snap.state).toBe('HAZARD_STOP');
+      expect(snap.destination).toBe('Main Exit');
+
+      // 5. Obstacle clears -> enters REASSESSING first, then promotes to NAVIGATING only on fresh post-reassessment frame
+      snap = nav.updatePerception({
+        now: 5500,
+        hazardLevel: 'none_detected',
+        visualFresh: true,
+        frameTimestamp: 5400,
+        allowDirectionalGuidance: true,
+      });
+      expect(snap.state).toBe('REASSESSING');
+
+      proc.ingest(
+        { sequence: 2, captureTimestampMs: 5600, receivedTimestampMs: 5620, sizeBytes: 850, contentHash: 'f2' },
+        5650
+      );
+      latest = proc.getLatestFreshFrame(5700);
+      conf = evaluatePerceptionConfidence({
+        fusion: makeHealthyFusion({ cameraStatus: latest.fresh ? 'valid' : 'stale' }),
+        frameAgeMs: latest.ageMs,
+        maxFreshFrameAgeMs: 2000,
+      });
+      snap = nav.updatePerception({
+        now: 5700,
+        hazardLevel: 'none_detected',
+        visualFresh: latest.fresh,
+        frameTimestamp: latest.frame?.captureTimestampMs ?? null,
+        allowDirectionalGuidance: conf.allowDirectionalGuidance,
+      });
+      expect(snap.state).toBe('NAVIGATING');
+      expect(snap.destination).toBe('Main Exit');
+    });
   });
 
   describe('ResearchInstrumentationLogger', () => {

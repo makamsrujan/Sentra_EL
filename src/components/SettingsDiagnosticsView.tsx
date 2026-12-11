@@ -28,6 +28,9 @@ import { speakText } from '../utils/audio';
 import { evaluateSensorFusion, DEFAULT_DEVICE_RUNTIME_CONFIG } from '../utils/sensorFusion';
 import { evaluatePerceptionConfidence } from '../utils/confidencePerception';
 import { researchLogger } from '../utils/researchLogger';
+import type { FailSafeEvaluation } from '../utils/failSafeManager';
+import type { NavigationSnapshot } from '../utils/navigationEngine';
+import type { CameraStreamStats } from '../utils/cameraStreamOptimizer';
 import {
   clearStoredTelemetryEvents,
   fetchDeviceConfig,
@@ -71,6 +74,9 @@ interface SettingsDiagnosticsViewProps {
   onStopMicTest: () => void;
   onToggleWakeWord: (enabled: boolean) => void | Promise<unknown>;
   onRestartMicrophone: () => void | Promise<unknown>;
+  navigationSnapshot?: NavigationSnapshot | null;
+  failSafeStatus?: FailSafeEvaluation | null;
+  frameStreamStats?: CameraStreamStats | null;
   onDeviceRegistered?: (deviceId: string) => void;
 }
 
@@ -90,6 +96,9 @@ export const SettingsDiagnosticsView: React.FC<SettingsDiagnosticsViewProps> = (
   onStopMicTest,
   onToggleWakeWord,
   onRestartMicrophone,
+  navigationSnapshot,
+  failSafeStatus,
+  frameStreamStats,
   onDeviceRegistered,
 }) => {
   const firebase = useFirebase();
@@ -1158,7 +1167,7 @@ export const SettingsDiagnosticsView: React.FC<SettingsDiagnosticsViewProps> = (
           const summary = researchLogger.getSummary();
           return (
             <div className="space-y-3 pt-2 border-t border-border/60 text-xs">
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 font-mono">
                 <div className="rounded-lg bg-secondary/40 p-2.5">
                   <p className="text-[10px] text-muted-foreground uppercase">Confidence</p>
                   <p className="font-bold text-foreground">{confidence.score} ({confidence.tier})</p>
@@ -1168,12 +1177,33 @@ export const SettingsDiagnosticsView: React.FC<SettingsDiagnosticsViewProps> = (
                   <p className="font-bold text-foreground">{confidence.allowDirectionalGuidance ? 'YES' : 'NO (Conservative)'}</p>
                 </div>
                 <div className="rounded-lg bg-secondary/40 p-2.5">
-                  <p className="text-[10px] text-muted-foreground uppercase">Logged Events</p>
-                  <p className="font-bold text-foreground">{summary.totalEntries} (Hazards: {summary.hazardCount})</p>
+                  <p className="text-[10px] text-muted-foreground uppercase">Navigation State</p>
+                  <p className="font-bold text-foreground truncate">
+                    {navigationSnapshot?.state ?? 'IDLE'}
+                    {navigationSnapshot?.destination ? ` → ${navigationSnapshot.destination}` : ''}
+                  </p>
                 </div>
                 <div className="rounded-lg bg-secondary/40 p-2.5">
-                  <p className="text-[10px] text-muted-foreground uppercase">Interruptions / False</p>
-                  <p className="font-bold text-foreground">{summary.navigationInterruptionCount} / {summary.falseAlertCount}</p>
+                  <p className="text-[10px] text-muted-foreground uppercase">Fail-Safe Status</p>
+                  <p className="font-bold text-foreground">
+                    {failSafeStatus?.degraded
+                      ? `DEGRADED (${failSafeStatus.activeFaults.join(', ')})`
+                      : 'NOMINAL'}
+                  </p>
+                </div>
+                <div className="rounded-lg bg-secondary/40 p-2.5">
+                  <p className="text-[10px] text-muted-foreground uppercase">Frame Stream (Acc / Stale / Dup)</p>
+                  <p className="font-bold text-foreground">
+                    {frameStreamStats
+                      ? `${frameStreamStats.acceptedCount} / ${frameStreamStats.staleDroppedCount} / ${frameStreamStats.duplicateDroppedCount}`
+                      : '0 / 0 / 0'}
+                  </p>
+                </div>
+                <div className="rounded-lg bg-secondary/40 p-2.5">
+                  <p className="text-[10px] text-muted-foreground uppercase">Logged / Int / False</p>
+                  <p className="font-bold text-foreground">
+                    {summary.totalEntries} / {summary.navigationInterruptionCount} / {summary.falseAlertCount}
+                  </p>
                 </div>
               </div>
 

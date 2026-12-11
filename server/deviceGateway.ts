@@ -66,6 +66,7 @@ interface FrameEntry {
   mimeType: 'image/jpeg';
   sequence: number;
   receivedAt: number;
+  captureTimestampMs?: number;
   sizeBytes: number;
 }
 
@@ -656,6 +657,7 @@ export class DeviceGateway {
     buffer: Buffer;
     sequence?: number;
     bootSessionId?: string;
+    captureTimestampMs?: number;
     sourceMode: 'hardware' | 'simulator';
   }): { ok: boolean; error?: string; status?: WearableFrameStatus } {
     const now = Date.now();
@@ -724,6 +726,7 @@ export class DeviceGateway {
       mimeType: 'image/jpeg',
       sequence: seq,
       receivedAt: now,
+      captureTimestampMs: params.captureTimestampMs ?? now,
       sizeBytes: params.buffer.length,
     };
 
