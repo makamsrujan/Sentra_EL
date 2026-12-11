@@ -223,9 +223,9 @@ export const DeviceStatusView: React.FC<DeviceStatusViewProps> = ({
           <div className="rounded-xl bg-secondary p-3 border border-border/60">
             <div className="flex items-center justify-between text-xs text-muted-foreground">
               <span>Forward VL53L0X</span>
-              {dev?.connected &&
-              dev.sensors.forwardDistanceCm !== null &&
-              dev.sensors.forwardDistanceCm < criticalCm ? (
+              {fusion?.forwardStatus === 'valid' &&
+              fusion.forwardDistanceCm !== null &&
+              fusion.forwardDistanceCm < criticalCm ? (
                 <AlertTriangle className="h-4 w-4 text-destructive" />
               ) : (
                 <ShieldCheck className="h-4 w-4 text-muted-foreground" />
@@ -233,15 +233,15 @@ export const DeviceStatusView: React.FC<DeviceStatusViewProps> = ({
             </div>
             <p
               className={`text-2xl font-bold mt-1 font-mono tabular-nums ${
-                dev?.connected &&
-                dev.sensors.forwardDistanceCm !== null &&
-                dev.sensors.forwardDistanceCm < criticalCm
+                fusion?.forwardStatus === 'valid' &&
+                fusion.forwardDistanceCm !== null &&
+                fusion.forwardDistanceCm < criticalCm
                   ? 'text-destructive'
                   : 'text-foreground'
               }`}
             >
-              {dev?.connected && dev.capabilities.forwardToF && dev.sensors.forwardDistanceCm !== null
-                ? `${Math.round(dev.sensors.forwardDistanceCm)} cm`
+              {fusion?.forwardStatus === 'valid' && fusion.forwardDistanceCm !== null
+                ? `${Math.round(fusion.forwardDistanceCm)} cm`
                 : '—'}
             </p>
             <p className="text-[11px] text-muted-foreground">
@@ -262,9 +262,9 @@ export const DeviceStatusView: React.FC<DeviceStatusViewProps> = ({
               <ShieldCheck className="h-4 w-4 text-primary" />
             </div>
             <p className="text-xl font-bold text-foreground mt-1 font-mono tabular-nums">
-              {dev?.connected && dev.capabilities.imu && dev.sensors.headPitchDeg !== null
-                ? `${Math.round(dev.sensors.headPitchDeg)}° Pitch`
-                : dev?.connected && dev.capabilities.imu && dev.sensors.imu
+              {fusion?.imuStatus === 'valid' && fusion.headPitchDeg !== null
+                ? `${Math.round(fusion.headPitchDeg)}° Pitch`
+                : fusion?.imuStatus === 'valid'
                 ? 'Active'
                 : '—'}
             </p>

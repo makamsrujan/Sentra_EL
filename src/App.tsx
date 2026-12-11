@@ -51,6 +51,7 @@ import type { LiveVoiceName } from './lib/firebase';
 import { PersistentNavigationEngine } from './utils/navigationEngine';
 import { PriorityAudioManager } from './utils/priorityAudio';
 import { researchLogger } from './utils/researchLogger';
+import { evaluateSensorFusion } from './utils/sensorFusion';
 import {
   Mic,
   MicOff,
@@ -364,18 +365,23 @@ export default function App() {
   const activeDeviceRef = useRef(activeDevice);
   activeDeviceRef.current = activeDevice;
 
-  // Clear stale vision hazard automatically if ToF recovers cleanly
+  // Clear stale vision/sensor hazard automatically if device disconnects, telemetry goes stale, or ToF recovers cleanly
   useEffect(() => {
-    if (!activeDevice || !activeDevice.connected) return;
-    const fwd = activeDevice.sensors.forwardDistanceCm;
-    const down = activeDevice.sensors.downwardDistanceMm;
-    const criticalCm = activeDevice.runtimeConfig?.proximityCriticalCm ?? 45;
     if (
-      activeHazard &&
-      (activeHazard.source === 'sensor_hardware' || activeHazard.source === 'sensor_simulator') &&
-      (fwd == null || fwd >= criticalCm) &&
-      (down == null || down <= 200)
+      !activeHazard ||
+      (activeHazard.source !== 'sensor_hardware' && activeHazard.source !== 'sensor_simulator')
     ) {
+      return;
+    }
+    const fusion = evaluateSensorFusion(activeDevice);
+    if (!fusion.deviceConnected || fusion.forwardStatus !== 'valid') {
+      setActiveHazard(null);
+      return;
+    }
+    const fwd = fusion.forwardDistanceCm;
+    const down = activeDevice?.sensors.downwardDistanceMm ?? null;
+    const criticalCm = activeDevice?.runtimeConfig?.proximityCriticalCm ?? 45;
+    if ((fwd == null || fwd >= criticalCm) && (down == null || down <= 200)) {
       setActiveHazard(null);
     }
   }, [activeDevice, activeHazard]);
@@ -1036,7 +1042,7 @@ export default function App() {
             model: 'gemini-3.8-live',
             userTranscript,
             assistantTranscript,
-            forwardDistanceCm: activeDeviceRef.current?.sensors.forwardDistanceCm ?? null,
+            forwardDistanceCm: evaluateSensorFusion(activeDeviceRef.current).forwardDistanceCm,
           })
           .catch(() => {});
       }
@@ -1334,19 +1340,22 @@ export default function App() {
           />
 
           {/* Compact Telemetry Summary Strip below Camera */}
+          {(() => {
+            const liveFusion = evaluateSensorFusion(activeDevice);
+            return (
           <div className="rounded-xl bg-card border border-border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
             <span className="text-muted-foreground">
               Forward ToF:{' '}
               <strong className="text-foreground tabular-nums">
-                {activeDevice?.connected && activeDevice.sensors.forwardDistanceCm != null
-                  ? `${activeDevice.sensors.forwardDistanceCm} cm`
+                {liveFusion.forwardStatus === 'valid' && liveFusion.forwardDistanceCm != null
+                  ? `${Math.round(liveFusion.forwardDistanceCm)} cm`
                   : '—'}
               </strong>
             </span>
             <span className="text-muted-foreground">
               Downward:{' '}
               <strong className="text-foreground tabular-nums">
-                {activeDevice?.connected && activeDevice.sensors.downwardDistanceMm != null
+                {liveFusion.downwardDropOffCapable && activeDevice?.sensors.downwardDistanceMm != null
                   ? `${activeDevice.sensors.downwardDistanceMm} mm`
                   : '—'}
               </strong>
@@ -1358,6 +1367,8 @@ export default function App() {
               </strong>
             </span>
           </div>
+            );
+          })()}
         </div>
 
         {/* Right Column: Active Section Content */}
