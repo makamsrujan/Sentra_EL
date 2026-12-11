@@ -58,7 +58,6 @@ import { type CameraStreamStats } from './utils/cameraStreamOptimizer';
 import {
   BatteryWarningTracker,
   resolveBatteryStatus,
-  type BrowserBatterySnapshot,
 } from './utils/batteryMonitor';
 import {
   Mic,
@@ -1382,7 +1381,7 @@ export default function App() {
     if (liveVoice.status === 'connected' && pendingLivePromptRef.current) {
       const prompt = pendingLivePromptRef.current;
       pendingLivePromptRef.current = null;
-      liveVoice.sendTextTurn(prompt);
+      void liveVoice.sendTextTurn(prompt);
     }
   }, [liveVoice.status, liveVoice.sendTextTurn]);
 
@@ -1391,7 +1390,7 @@ export default function App() {
       const clean = prompt.trim();
       if (!clean) return;
       if (liveVoice.status === 'connected') {
-        liveVoice.sendTextTurn(clean);
+        await liveVoice.sendTextTurn(clean);
         return;
       }
       pendingLivePromptRef.current = clean;
@@ -1433,11 +1432,6 @@ export default function App() {
     [voice, liveVoice]
   );
 
-  const [browserBattery, setBrowserBattery] = useState<BrowserBatterySnapshot>({
-    supported: false,
-    levelPercent: null,
-    charging: null,
-  });
   const batteryWarningTrackerRef = useRef<BatteryWarningTracker | null>(null);
   if (!batteryWarningTrackerRef.current) {
     batteryWarningTrackerRef.current = new BatteryWarningTracker();
@@ -1447,50 +1441,9 @@ export default function App() {
     message: string;
   } | null>(null);
 
-  useEffect(() => {
-    const navAny = navigator as Navigator & {
-      getBattery?: () => Promise<{
-        level: number;
-        charging: boolean;
-        addEventListener: (type: string, listener: () => void) => void;
-        removeEventListener: (type: string, listener: () => void) => void;
-      }>;
-    };
-    if (typeof navigator === 'undefined' || typeof navAny.getBattery !== 'function') {
-      return;
-    }
-    let mounted = true;
-    let batteryManager: Awaited<ReturnType<NonNullable<typeof navAny.getBattery>>> | null = null;
-    const syncBattery = () => {
-      if (!mounted || !batteryManager) return;
-      setBrowserBattery({
-        supported: true,
-        levelPercent: Math.round(batteryManager.level * 100),
-        charging: Boolean(batteryManager.charging),
-      });
-    };
-    navAny
-      .getBattery()
-      .then((bm) => {
-        if (!mounted) return;
-        batteryManager = bm;
-        syncBattery();
-        bm.addEventListener('levelchange', syncBattery);
-        bm.addEventListener('chargingchange', syncBattery);
-      })
-      .catch(() => {});
-    return () => {
-      mounted = false;
-      if (batteryManager) {
-        batteryManager.removeEventListener('levelchange', syncBattery);
-        batteryManager.removeEventListener('chargingchange', syncBattery);
-      }
-    };
-  }, []);
-
   const batteryStatus = useMemo(
-    () => resolveBatteryStatus(activeDevice, browserBattery),
-    [activeDevice, browserBattery]
+    () => resolveBatteryStatus(activeDevice),
+    [activeDevice]
   );
 
   useEffect(() => {
@@ -2124,7 +2077,12 @@ export default function App() {
                     onSubmit={(e) => {
                       e.preventDefault();
                       if (typedQuery.trim()) {
-                        handleUserQuery(typedQuery.trim());
+                        const q = typedQuery.trim();
+                        if (liveVoice.status === 'connected') {
+                          void sendViaGeminiLive(q);
+                        } else {
+                          handleUserQuery(q);
+                        }
                         setTypedQuery('');
                       }
                     }}

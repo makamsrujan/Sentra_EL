@@ -385,7 +385,7 @@ export function useGeminiLiveVoice(options: LiveVoiceHookOptions) {
           }
         };
 
-        videoTimerRef.current = window.setTimeout(runVideoTick, 500);
+        videoTimerRef.current = window.setTimeout(runVideoTick, 50);
       };
 
       ws.onmessage = (event) => {
@@ -489,9 +489,35 @@ export function useGeminiLiveVoice(options: LiveVoiceHookOptions) {
     }
   }, [disconnect, options.voiceName, schedulePcm24kChunk, stopPlaybackQueue]);
 
-  const sendTextTurn = useCallback((text: string) => {
+  const sendTextTurn = useCallback(async (text: string) => {
     const trimmed = text.trim();
     if (!trimmed || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return false;
+
+    if (cameraSourceRef.current === 'browser_camera' && captureSnapshotRef.current) {
+      try {
+        const snap = await captureSnapshotRef.current();
+        const now = Date.now();
+        if (snap.dataUrl && snap.dataUrl.includes(',') && wsRef.current?.readyState === WebSocket.OPEN) {
+          const b64 = snap.dataUrl.split(',')[1];
+          if (b64) {
+            const seq = ++frameSeqRef.current;
+            const captureTs = snap.timestamp ?? now;
+            wsRef.current.send(
+              JSON.stringify({
+                type: 'video',
+                data: b64,
+                sequence: seq,
+                captureTimestampMs: captureTs,
+                force: true,
+              })
+            );
+            onFrameCapturedRef.current?.(captureTs);
+          }
+        }
+      } catch {}
+    }
+
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return false;
     userTurnBufferRef.current = trimmed;
     setUserTranscript(trimmed);
     wsRef.current.send(JSON.stringify({ type: 'text', text: trimmed }));

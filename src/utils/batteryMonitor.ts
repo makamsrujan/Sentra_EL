@@ -4,16 +4,10 @@ export type BatterySource =
   | 'wearable_percent'
   | 'wearable_lipo_adc'
   | 'wearable_usb_5v'
-  | 'device_browser'
+  | 'wearable_usb_no_gauge'
   | 'unavailable';
 
 export type BatteryAlertLevel = 'normal' | 'charging' | 'low' | 'critical' | 'unavailable';
-
-export interface BrowserBatterySnapshot {
-  supported: boolean;
-  levelPercent: number | null;
-  charging: boolean | null;
-}
 
 export interface BatteryStatusSummary {
   source: BatterySource;
@@ -41,10 +35,11 @@ export function lipoVoltageToPercent(voltageV: number): number | null {
   return Math.max(0, Math.min(100, Math.round(pct)));
 }
 
-export function resolveBatteryStatus(
-  device: DeviceLiveState | null,
-  browserBattery?: BrowserBatterySnapshot | null
-): BatteryStatusSummary {
+/**
+ * Resolves battery status strictly from wearable hardware telemetry (never
+ * falls back to laptop/browser battery so the power bank status is never misreported).
+ */
+export function resolveBatteryStatus(device: DeviceLiveState | null): BatteryStatusSummary {
   const connected = Boolean(device?.connected);
 
   if (connected && device) {
@@ -72,8 +67,8 @@ export function resolveBatteryStatus(
         label: `${pct}%`,
         detail:
           voltageV !== null
-            ? `Wearable battery ${pct}% (${voltageV.toFixed(2)} V)`
-            : `Wearable battery ${pct}%`,
+            ? `Power bank ${pct}% (${voltageV.toFixed(2)} V)`
+            : `Power bank ${pct}%`,
       };
     }
 
@@ -111,30 +106,15 @@ export function resolveBatteryStatus(
           : `Power bank USB rail (${voltageV.toFixed(2)} V)`,
       };
     }
-  }
 
-  if (
-    browserBattery?.supported &&
-    browserBattery.levelPercent !== null &&
-    Number.isFinite(browserBattery.levelPercent)
-  ) {
-    const pct = Math.max(0, Math.min(100, Math.round(browserBattery.levelPercent)));
-    const charging = Boolean(browserBattery.charging);
-    const alertLevel: BatteryAlertLevel = charging
-      ? 'charging'
-      : pct <= CRITICAL_BATTERY_PERCENT
-      ? 'critical'
-      : pct <= LOW_BATTERY_PERCENT
-      ? 'low'
-      : 'normal';
     return {
-      source: 'device_browser',
-      percent: pct,
+      source: 'wearable_usb_no_gauge',
+      percent: null,
       voltageV: null,
       charging,
-      alertLevel,
-      label: `${pct}%`,
-      detail: charging ? `Device battery ${pct}% (charging)` : `Device battery ${pct}%`,
+      alertLevel: 'normal',
+      label: 'USB Bank',
+      detail: '5000mAh USB power bank connected (no fuel gauge or ADC divider; % unavailable)',
     };
   }
 
@@ -145,7 +125,7 @@ export function resolveBatteryStatus(
     charging: false,
     alertLevel: 'unavailable',
     label: '—',
-    detail: connected ? '5000mAh USB Bank (No Fuel Gauge)' : 'Battery telemetry unavailable',
+    detail: 'Wearable power bank offline',
   };
 }
 
@@ -176,9 +156,6 @@ export class BatteryWarningTracker {
       return { shouldWarn: false, severity: null, message: null };
     }
 
-    const targetLabel =
-      summary.source === 'device_browser' ? 'Device battery' : 'Wearable power bank';
-
     if (summary.alertLevel === 'critical') {
       if (!this.warnedCritical) {
         this.warnedCritical = true;
@@ -187,7 +164,7 @@ export class BatteryWarningTracker {
         return {
           shouldWarn: true,
           severity: 'critical',
-          message: `Critical battery warning: ${targetLabel} is at ${pctText}. Connect a charger immediately.`,
+          message: `Critical battery warning: Wearable power bank is at ${pctText}. Connect a charger immediately.`,
         };
       }
       return { shouldWarn: false, severity: null, message: null };
@@ -204,7 +181,7 @@ export class BatteryWarningTracker {
       return {
         shouldWarn: true,
         severity: 'low',
-        message: `Low battery warning: ${targetLabel} is at ${pctText}. Please recharge soon.`,
+        message: `Low battery warning: Wearable power bank is at ${pctText}. Please recharge soon.`,
       };
     }
 

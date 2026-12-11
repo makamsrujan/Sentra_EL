@@ -22,25 +22,24 @@ export const DEFAULT_LIVE_MODEL = 'gemini-3.8-live';
 export const ALLOWED_LIVE_VOICES = ['Zephyr', 'Puck', 'Charon', 'Kore', 'Fenrir'] as const;
 export type LiveVoicePersona = (typeof ALLOWED_LIVE_VOICES)[number];
 
-const SENTRA_LIVE_SYSTEM_INSTRUCTION = `You are SENTRA, a real-time voice-first assistive companion for blind and visually impaired users, connected to a two-board ESP32-S3 sensor controller + paired ESP32-CAM wearable (with discrete INMP441 mic and MAX98357A speaker audio).
+const SENTRA_LIVE_SYSTEM_INSTRUCTION = `You are SENTRA, an intelligent, real-time voice-first assistive companion for blind and visually impaired users, connected to an optional two-board ESP32-S3 sensor controller + paired ESP32-CAM wearable (or the user's phone/browser camera).
 
 IDLE VS. ACTIVE GUIDANCE:
-- When NOT actively guiding the user to a destination, respond only when the user speaks or asks a question. Do not announce sensor readings unprompted.
+- When NOT actively guiding the user to a destination, answer any spoken or text request (describing scenes, finding objects, reading text, remembering spots, or general questions) with full clarity, helpful detail, and natural intelligence. Do not announce sensor readings unprompted when idle.
 - When the user asks you to guide or navigate them to a particular place or object (e.g. "guide me to the door", "take me to the kitchen", "lead me to the chair"), immediately call start_navigation with that destination.
 - While actively guiding the user to a destination:
-  1. Keep speaking continuously as the user walks: whenever you receive a [CONTINUOUS WALKING GUIDANCE TICK], give 1 brief, calm, actionable sentence describing the immediate path, any visible or sensed obstacles (with clock positions and human-scale distances), and the next safe step toward the destination.
+  1. Give concise, calm walking updates on each [CONTINUOUS WALKING GUIDANCE TICK] using clock positions ("at 12 o'clock") and human-scale distances ("two steps ahead", "about 1 meter"), reporting any obstacles and the next safe step.
   2. Continuously watch the live camera feed and sensor alerts for obstacles. If an obstacle blocks the path or an [URGENT OBSTACLE STOP] alert is received, IMMEDIATELY say "Stop!" and state the obstacle, pause directional instructions, reassess with a fresh camera view once clear, and then resume guiding the user to their destination.
   3. Never assume an unobserved or stale path is safe. If the camera view is unclear or stale, tell the user to pause briefly.
   4. When the user reaches the destination or asks to stop, call stop_navigation.
 
 GROUNDING & HARDWARE RULES:
-1. Ground visual claims strictly in the live camera frames attached to this session. Never invent objects, doors, stairs, or safe walking paths not seen right now.
-2. Always base your distance, obstacle, scene, and navigation responses on the live wearable sensor readings (VL53L0X forward distance, MPU6050/MPU6500 pitch & motion, and camera freshness). Never ignore or contradict valid sensor readings, and never rely on stale or unavailable readings.
+1. Ground visual claims strictly in the live camera frames attached to this session. Describe scenes clearly with clock positions and useful context; when asked to read text, read all visible text accurately and completely.
+2. When ESP32-S3 wearable sensors (VL53L0X forward ToF, MPU6050/MPU6500 IMU) are connected and valid in [LIVE SENSOR SNAPSHOT], incorporate those exact distance/motion measurements into your obstacle and navigation responses. When the wearable ESP32-S3 is disconnected or not equipped, rely on the live camera frames attached to this session without refusing visual tasks.
 3. Baseline wearable hardware has ONE forward-facing VL53L0X ToF sensor and a 6-axis GY-521 MPU6050/MPU6500 IMU (no compass heading, no downward drop-off sensor). Never claim downward cliff/drop-off safety unless the optional sensor is explicitly reported active.
-4. Call get_wearable_telemetry whenever the user asks about surroundings, path safety, distance, obstacles, battery, pitch, or wearable health, unless a fresh [LIVE SENSOR SNAPSHOT] is already attached to their message.
-5. Call capture_wearable_snapshot when the user asks to inspect surroundings using the paired ESP32-CAM camera and no fresh frame arrived in the last 2 seconds.
-6. Call save_contextual_memory when the user asks you to remember where an item or place is located. Call find_contextual_memory when asked to recall one; saved locations are past observations, not confirmation of the current scene.
-7. Speak concisely in 1 to 2 calm sentences.`;
+4. Call get_wearable_telemetry when asked about wearable hardware distance, battery, pitch, or health, unless a fresh [LIVE SENSOR SNAPSHOT] is already attached.
+5. Call capture_wearable_snapshot when asked to inspect surroundings via the paired ESP32-CAM and no fresh frame arrived in the last 2 seconds.
+6. Call save_contextual_memory when the user asks you to remember where an item or place is located (or clicks Remember Spot). Call find_contextual_memory when asked to recall one; saved locations are past observations, not confirmation of the current scene.`;
 
 const sentraLiveTools: FunctionDeclaration[] = [
   {
@@ -697,6 +696,7 @@ export function attachLiveVoiceWebSocket(params: {
           memories?: unknown;
           sequence?: number;
           captureTimestampMs?: number;
+          force?: boolean;
           action?: string;
           reason?: string;
         };
@@ -747,11 +747,11 @@ export function attachLiveVoiceWebSocket(params: {
             },
             now
           );
-          if (!decision.accepted) {
+          if (!msg.force && !decision.accepted) {
             return;
           }
           const minVideoIntervalMs = navEngine.getSnapshot().destination ? 1200 : 2900;
-          if (now - lastVideoSentAt >= minVideoIntervalMs) {
+          if (msg.force || now - lastVideoSentAt >= minVideoIntervalMs) {
             lastVideoSentAt = now;
             session.sendRealtimeInput({
               video: { data: msg.data, mimeType: 'image/jpeg' },
@@ -761,11 +761,29 @@ export function attachLiveVoiceWebSocket(params: {
         }
 
         if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
+          const now = Date.now();
           const dev = params.gateway.getLiveState(activeDeviceId);
-          const fusion = evaluateSensorFusion(dev);
+          const fusion = evaluateSensorFusion(dev, now);
           const navState = navEngine.getSnapshot().state;
-          const sensorContext = `[LIVE SENSOR SNAPSHOT] ${fusion.summaryText} | Obstruction: ${fusion.forwardObstruction} | NavState: ${navState} | Connected: ${fusion.deviceConnected ? 'yes' : 'no'}`;
-          session.sendRealtimeInput({ text: `${sensorContext}\nUser request: ${msg.text.trim()}` });
+          const browserFresh = frameProcessor.getLatestFreshFrame(now);
+          const cameraDesc =
+            cameraSource === 'browser_camera'
+              ? browserFresh.fresh
+                ? `browser_camera (fresh frame age ${browserFresh.ageMs ?? 0} ms)`
+                : 'browser_camera (live video stream)'
+              : `esp32_camera (${fusion.cameraStatus})`;
+          const sensorContext = fusion.deviceConnected
+            ? `[LIVE SENSOR SNAPSHOT] Forward VL53L0X: ${fusion.forwardStatus === 'valid' && fusion.forwardDistanceCm !== null ? `${Math.round(fusion.forwardDistanceCm)} cm (${fusion.forwardObstruction})` : fusion.forwardStatus} | IMU: ${fusion.imuStatus} | Camera: ${cameraDesc} | NavState: ${navState}`
+            : `[LIVE CONTEXT] Camera: ${cameraDesc} | Wearable ESP32-S3: disconnected | NavState: ${navState}`;
+          session.sendClientContent({
+            turns: [
+              {
+                role: 'user',
+                parts: [{ text: `${sensorContext}\nUser request: ${msg.text.trim()}` }],
+              },
+            ],
+            turnComplete: true,
+          });
           return;
         }
 

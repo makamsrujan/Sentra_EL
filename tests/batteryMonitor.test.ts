@@ -94,21 +94,13 @@ describe('Battery Monitor & Power-Bank Warning Logic', () => {
     expect(usbLow.label).toBe('4.55V');
   });
 
-  it('falls back to browser/device battery only when wearable has no battery reading, and never fabricates unavailable readings', () => {
-    const fallback = resolveBatteryStatus(makeDevice(), {
-      supported: true,
-      levelPercent: 15,
-      charging: false,
-    });
-    expect(fallback.source).toBe('device_browser');
-    expect(fallback.percent).toBe(15);
-    expect(fallback.alertLevel).toBe('low');
+  it('reports USB Bank without fabricating a percentage when connected without fuel gauge, and offline when disconnected', () => {
+    const noGauge = resolveBatteryStatus(makeDevice());
+    expect(noGauge.source).toBe('wearable_usb_no_gauge');
+    expect(noGauge.percent).toBeNull();
+    expect(noGauge.label).toBe('USB Bank');
 
-    const unavailable = resolveBatteryStatus(null, {
-      supported: false,
-      levelPercent: null,
-      charging: null,
-    });
+    const unavailable = resolveBatteryStatus(null);
     expect(unavailable.source).toBe('unavailable');
     expect(unavailable.percent).toBeNull();
     expect(unavailable.label).toBe('—');
