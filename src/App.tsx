@@ -48,17 +48,6 @@ import {
 import { useFirebase } from './contexts/FirebaseContext';
 import { useGeminiLiveVoice } from './hooks/useGeminiLiveVoice';
 import type { LiveVoiceName } from './lib/firebase';
-import { PersistentNavigationEngine, type NavigationSnapshot } from './utils/navigationEngine';
-import { PriorityAudioManager } from './utils/priorityAudio';
-import { researchLogger } from './utils/researchLogger';
-import { evaluateSensorFusion } from './utils/sensorFusion';
-import { FailSafeManager, type FailSafeEvaluation } from './utils/failSafeManager';
-import { evaluatePerceptionConfidence } from './utils/confidencePerception';
-import { type CameraStreamStats } from './utils/cameraStreamOptimizer';
-import {
-  BatteryWarningTracker,
-  resolveBatteryStatus,
-} from './utils/batteryMonitor';
 import {
   Mic,
   MicOff,
@@ -87,10 +76,6 @@ import {
   LogIn,
   LogOut,
   User as UserIcon,
-  Battery,
-  BatteryCharging,
-  BatteryLow,
-  BatteryWarning,
 } from 'lucide-react';
 
 const STATS_STORAGE_KEY = 'sentra.stats.v2';
@@ -376,23 +361,18 @@ export default function App() {
   const activeDeviceRef = useRef(activeDevice);
   activeDeviceRef.current = activeDevice;
 
-  // Clear stale vision/sensor hazard automatically if device disconnects, telemetry goes stale, or ToF recovers cleanly
+  // Clear stale vision hazard automatically if ToF recovers cleanly
   useEffect(() => {
+    if (!activeDevice || !activeDevice.connected) return;
+    const fwd = activeDevice.sensors.forwardDistanceCm;
+    const down = activeDevice.sensors.downwardDistanceMm;
+    const criticalCm = activeDevice.runtimeConfig?.proximityCriticalCm ?? 45;
     if (
-      !activeHazard ||
-      (activeHazard.source !== 'sensor_hardware' && activeHazard.source !== 'sensor_simulator')
+      activeHazard &&
+      (activeHazard.source === 'sensor_hardware' || activeHazard.source === 'sensor_simulator') &&
+      (fwd == null || fwd >= criticalCm) &&
+      (down == null || down <= 200)
     ) {
-      return;
-    }
-    const fusion = evaluateSensorFusion(activeDevice);
-    if (!fusion.deviceConnected || fusion.forwardStatus !== 'valid') {
-      setActiveHazard(null);
-      return;
-    }
-    const fwd = fusion.forwardDistanceCm;
-    const down = activeDevice?.sensors.downwardDistanceMm ?? null;
-    const criticalCm = activeDevice?.runtimeConfig?.proximityCriticalCm ?? 45;
-    if ((fwd == null || fwd >= criticalCm) && (down == null || down <= 200)) {
       setActiveHazard(null);
     }
   }, [activeDevice, activeHazard]);
@@ -962,79 +942,6 @@ export default function App() {
     onUnsupportedFallback: () => setShowTextInput(true),
   });
 
-  const navigationEngineRef = useRef<PersistentNavigationEngine | null>(null);
-  if (!navigationEngineRef.current) {
-    navigationEngineRef.current = new PersistentNavigationEngine();
-  }
-  const failSafeRef = useRef<FailSafeManager | null>(null);
-  if (!failSafeRef.current) {
-    failSafeRef.current = new FailSafeManager(15000);
-  }
-  const [navSnapshot, setNavSnapshot] = useState<NavigationSnapshot>(() =>
-    navigationEngineRef.current!.getSnapshot()
-  );
-  const [failSafeStatus, setFailSafeStatus] = useState<FailSafeEvaluation | null>(null);
-  const [frameStreamStats, setFrameStreamStats] = useState<CameraStreamStats | null>(null);
-
-  const liveVoiceStopPlaybackRef = useRef<(() => void) | null>(null);
-  const sendNavControlRef = useRef<
-    ((action: 'pause' | 'resume' | 'cancel', reason?: string) => boolean) | null
-  >(null);
-  const latestBrowserFrameAtRef = useRef<number | null>(null);
-  const obstacleAlertLatchedRef = useRef(false);
-  const liveVoiceWasConnectedRef = useRef(false);
-  const hardwareWasConnectedRef = useRef(false);
-  const isOnlineRef = useRef(isOnline);
-  isOnlineRef.current = isOnline;
-
-  const priorityAudioRef = useRef<PriorityAudioManager | null>(null);
-  if (!priorityAudioRef.current) {
-    priorityAudioRef.current = new PriorityAudioManager({
-      interruptGeminiAudio: () => liveVoiceStopPlaybackRef.current?.(),
-      onDispatched: (req, result) => {
-        researchLogger.record({
-          recordedAtMs: req.now ?? Date.now(),
-          eventType: 'audio_warning',
-          sensorTimestampMs: activeDeviceRef.current?.lastTelemetryAt ?? null,
-          cameraFrameAgeMs: activeDeviceRef.current?.frameAgeMs ?? null,
-          hazardDetectionLatencyMs: null,
-          audioWarningLatencyMs: result.latencyMs,
-          falseAlert: false,
-          navigationInterruption: req.priority === 'emergency' || req.priority === 'safety',
-          navigationState: navigationEngineRef.current?.getSnapshot().state ?? null,
-          notes: `[${req.priority}] ${req.text}`,
-        });
-      },
-    });
-  }
-
-  useEffect(() => {
-    const nav = navigationEngineRef.current;
-    if (!nav) return;
-    setNavSnapshot(nav.getSnapshot());
-    return nav.subscribe((snap, transition) => {
-      setNavSnapshot(snap);
-      if (transition) {
-        const isInterruption =
-          transition.to === 'HAZARD_STOP' ||
-          transition.to === 'PAUSED' ||
-          (transition.from === 'NAVIGATING' && transition.to === 'REASSESSING');
-        researchLogger.record({
-          recordedAtMs: transition.timestamp,
-          eventType: isInterruption ? 'navigation_interruption' : 'sensor_tick',
-          sensorTimestampMs: activeDeviceRef.current?.lastTelemetryAt ?? null,
-          cameraFrameAgeMs: activeDeviceRef.current?.frameAgeMs ?? null,
-          hazardDetectionLatencyMs: null,
-          audioWarningLatencyMs: null,
-          falseAlert: false,
-          navigationInterruption: isInterruption,
-          navigationState: snap.state,
-          notes: `${transition.from} -> ${transition.to}: ${transition.reason}`,
-        });
-      }
-    });
-  }, []);
-
   const liveVoice = useGeminiLiveVoice({
     memories,
     deviceId: settings.selectedWearableDeviceId,
@@ -1046,107 +953,10 @@ export default function App() {
       const snap = await cameraRef.current?.captureSnapshot();
       return { dataUrl: snap?.dataUrl ?? null, timestamp: snap?.timestamp ?? null };
     },
-    onFrameCaptured: (timestampMs) => {
-      latestBrowserFrameAtRef.current = timestampMs;
-    },
-    onFrameStatsChange: (stats) => {
-      setFrameStreamStats(stats);
-    },
     onMemorySaved: (item) => {
       saveMemoriesLocally([item, ...memoriesRef.current.filter((m) => m.id !== item.id)]);
       if (firebase.user) {
         firebase.saveMemory(item).catch(() => {});
-      }
-    },
-    onNavigationEvent: (evt) => {
-      const nav = navigationEngineRef.current;
-      if (!nav) return;
-      const evtName = String(evt.event || '').toUpperCase();
-      if (evtName === 'STARTED' && evt.destination) {
-        nav.startNavigation(evt.destination);
-      } else if (evtName === 'PAUSED') {
-        nav.pause(evt.reason || 'Paused');
-      } else if (evtName === 'HAZARD_STOP') {
-        nav.updatePerception({
-          hazardLevel: 'critical',
-          hazardReason: evt.reason || 'Obstacle detected',
-          visualFresh: false,
-          frameTimestamp: null,
-          allowDirectionalGuidance: false,
-        });
-      } else if (evtName === 'REASSESSING') {
-        if (nav.getSnapshot().state === 'IDLE' && evt.destination) {
-          nav.startNavigation(evt.destination);
-        } else {
-          nav.resume();
-        }
-      } else if (evtName === 'NAVIGATING') {
-        const snap = nav.getSnapshot();
-        const ts = Date.now();
-        if (snap.state === 'IDLE' && evt.destination) {
-          nav.startNavigation(evt.destination, ts);
-        }
-        nav.updatePerception({
-          now: ts,
-          hazardLevel: 'none_detected',
-          visualFresh: true,
-          frameTimestamp: ts,
-          allowDirectionalGuidance: true,
-        });
-      } else if (evtName === 'ARRIVED') {
-        nav.markArrived();
-      } else if (evtName === 'CANCELLED') {
-        nav.cancel();
-      }
-    },
-    onHardwareEvent: (evt) => {
-      if (evt.event === 'PROXIMITY_CRITICAL') {
-        const now = Date.now();
-        const distText =
-          typeof evt.distanceCm === 'number' && Number.isFinite(evt.distanceCm)
-            ? `${Math.round(evt.distanceCm)} centimeters`
-            : 'close range';
-        const nav = navigationEngineRef.current;
-        const preSnap = nav?.getSnapshot();
-        const isGuiding = Boolean(
-          evt.activeDestination ||
-            (preSnap && preSnap.state !== 'IDLE' && preSnap.state !== 'ARRIVED')
-        );
-        const navSnap = nav?.updatePerception({
-          now,
-          hazardLevel: 'critical',
-          hazardReason: `Obstacle at ${distText}`,
-          visualFresh: false,
-          frameTimestamp: null,
-          allowDirectionalGuidance: false,
-        });
-        let audioResult;
-        if (isGuiding && !obstacleAlertLatchedRef.current) {
-          obstacleAlertLatchedRef.current = true;
-          audioResult = priorityAudioRef.current?.dispatch({
-            text: `Stop! Obstacle ahead at ${distText}.`,
-            priority: 'emergency',
-            dedupeKey: 'live-proximity-critical',
-            cooldownMs: 10000,
-            playLocalChime: true,
-            now,
-          });
-        }
-        researchLogger.record({
-          recordedAtMs: now,
-          eventType: 'hazard_detected',
-          sensorTimestampMs: activeDeviceRef.current?.lastTelemetryAt ?? null,
-          cameraFrameAgeMs: activeDeviceRef.current?.frameAgeMs ?? null,
-          hazardDetectionLatencyMs:
-            activeDeviceRef.current?.lastTelemetryAt != null
-              ? Math.max(0, now - activeDeviceRef.current.lastTelemetryAt)
-              : null,
-          audioWarningLatencyMs: audioResult?.latencyMs ?? null,
-          falseAlert: false,
-          navigationInterruption: isGuiding,
-          navigationState: navSnap?.state ?? null,
-          notes: `PROXIMITY_CRITICAL at ${distText}`,
-        });
       }
     },
     onTurnComplete: ({ userTranscript, assistantTranscript }) => {
@@ -1160,254 +970,18 @@ export default function App() {
             model: 'gemini-3.8-live',
             userTranscript,
             assistantTranscript,
-            forwardDistanceCm: evaluateSensorFusion(activeDeviceRef.current).forwardDistanceCm,
+            forwardDistanceCm: activeDeviceRef.current?.sensors.forwardDistanceCm ?? null,
           })
           .catch(() => {});
       }
     },
   });
 
-  liveVoiceStopPlaybackRef.current = liveVoice.stopPlaybackQueue;
-  sendNavControlRef.current = liveVoice.sendNavigationControl;
   liveVoiceConnectRef.current = liveVoice.connect;
   liveVoiceStatusRef.current = liveVoice.status;
 
-  useEffect(() => {
-    if (liveVoice.status === 'connected') {
-      liveVoiceWasConnectedRef.current = true;
-    }
-  }, [liveVoice.status]);
-
-  useEffect(() => {
-    if (activeDevice?.connected) {
-      hardwareWasConnectedRef.current = true;
-    }
-  }, [activeDevice?.connected]);
-
-  // Continuous 1-second closed-loop fail-safe, navigation state sync, and local proximity fallback
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      const now = Date.now();
-      const nav = navigationEngineRef.current;
-      const failSafe = failSafeRef.current;
-      if (!nav || !failSafe) return;
-
-      const dev = activeDeviceRef.current;
-      const fusion = evaluateSensorFusion(dev, now);
-      const source = settingsRef.current.cameraSource;
-
-      let effectiveCameraStatus = fusion.cameraStatus;
-      let effectiveFrameAgeMs: number | null = dev?.frameAgeMs ?? null;
-      let latestFrameTimestamp: number | null = dev?.frameTimestamp ?? null;
-
-      if (source === 'browser_camera') {
-        const latestAt = latestBrowserFrameAtRef.current;
-        if (!isCameraReadyRef.current) {
-          effectiveCameraStatus = 'unavailable';
-          effectiveFrameAgeMs = null;
-          latestFrameTimestamp = null;
-        } else if (latestAt !== null) {
-          const age = Math.max(0, now - latestAt);
-          effectiveFrameAgeMs = age;
-          effectiveCameraStatus = age <= 4000 ? 'valid' : 'stale';
-          latestFrameTimestamp = latestAt;
-        } else {
-          // Camera active in browser; allow local perception confidence until frame stream stamps arrive
-          effectiveCameraStatus = 'valid';
-          effectiveFrameAgeMs = 0;
-          latestFrameTimestamp = now;
-        }
-      }
-
-      const effectiveFusion = {
-        ...fusion,
-        cameraStatus: effectiveCameraStatus,
-      };
-
-      const confidence = evaluatePerceptionConfidence({
-        fusion: effectiveFusion,
-        frameAgeMs: effectiveFrameAgeMs,
-        maxFreshFrameAgeMs: 4000,
-      });
-
-      const currentNavState = nav.getSnapshot().state;
-      const isNavigating = currentNavState !== 'IDLE' && currentNavState !== 'ARRIVED';
-      const sessionActive = isNavigating || liveVoiceWasConnectedRef.current;
-
-      let fsSuspend = false;
-      let fsReason: string | null = null;
-
-      if (sessionActive) {
-        const fsEval = failSafe.evaluate(
-          {
-            networkOnline: isOnlineRef.current,
-            deviceConnected: Boolean(dev?.connected),
-            fusion: effectiveFusion,
-            geminiSessionConnected: liveVoiceStatusRef.current === 'connected',
-            audioOutputAvailable:
-              !settingsRef.current.voiceMuted && settingsRef.current.voiceVolume > 0.01,
-            requireWearableSensors:
-              source === 'esp32_camera' || hardwareWasConnectedRef.current,
-          },
-          now
-        );
-
-        fsSuspend = fsEval.suspendNavigation;
-        fsReason = fsEval.announcement;
-
-        setFailSafeStatus((prev) => {
-          const prevKey = prev ? prev.activeFaults.join(',') : '';
-          const nextKey = fsEval.activeFaults.join(',');
-          if (
-            prev &&
-            prev.degraded === fsEval.degraded &&
-            prev.suspendNavigation === fsEval.suspendNavigation &&
-            prev.localProximityWarningsAvailable === fsEval.localProximityWarningsAvailable &&
-            prevKey === nextKey
-          ) {
-            return prev;
-          }
-          return fsEval;
-        });
-
-        if (fsEval.degraded && fsEval.announcement) {
-          const audioResult = isNavigating
-            ? priorityAudioRef.current?.dispatch({
-                text: fsEval.announcement,
-                priority: 'safety',
-                dedupeKey: `failsafe:${fsEval.activeFaults.join(',')}`,
-                cooldownMs: 15000,
-                now,
-              })
-            : undefined;
-          researchLogger.record({
-            recordedAtMs: now,
-            eventType: 'fail_safe_triggered',
-            sensorTimestampMs: dev?.lastTelemetryAt ?? null,
-            cameraFrameAgeMs: effectiveFrameAgeMs,
-            hazardDetectionLatencyMs: null,
-            audioWarningLatencyMs: audioResult?.latencyMs ?? null,
-            falseAlert: false,
-            navigationInterruption: fsEval.suspendNavigation && isNavigating,
-            navigationState: currentNavState,
-            notes: `Faults=[${fsEval.activeFaults.join(',')}] ${fsEval.announcement}`,
-          });
-
-          if (
-            fsEval.suspendNavigation &&
-            (currentNavState === 'NAVIGATING' || currentNavState === 'REASSESSING')
-          ) {
-            sendNavControlRef.current?.('pause', fsEval.announcement);
-          }
-        }
-      } else {
-        failSafe.reset();
-        setFailSafeStatus((prev) => (prev === null ? prev : null));
-      }
-
-      const criticalClearThreshold = (dev?.runtimeConfig?.proximityCriticalCm ?? 45) + 15;
-      if (
-        !isNavigating ||
-        !fusion.deviceConnected ||
-        fusion.forwardStatus !== 'valid' ||
-        (fusion.forwardObstruction !== 'critical' &&
-          (fusion.forwardDistanceCm === null ||
-            fusion.forwardDistanceCm >= criticalClearThreshold))
-      ) {
-        obstacleAlertLatchedRef.current = false;
-      }
-
-      // Local proximity warning fallback whenever active navigation loses Gemini Live while wearable telemetry + audio remain available
-      if (
-        isNavigating &&
-        liveVoiceStatusRef.current !== 'connected' &&
-        fusion.deviceConnected &&
-        fusion.forwardStatus === 'valid' &&
-        fusion.forwardObstruction === 'critical' &&
-        !obstacleAlertLatchedRef.current
-      ) {
-        obstacleAlertLatchedRef.current = true;
-        const distText =
-          fusion.forwardDistanceCm !== null
-            ? `${Math.round(fusion.forwardDistanceCm)} centimeters`
-            : 'close range';
-        const audioResult = priorityAudioRef.current?.dispatch({
-          text: `Stop! Obstacle ahead at ${distText}.`,
-          priority: 'emergency',
-          dedupeKey: 'local-proximity-critical',
-          cooldownMs: 10000,
-          playLocalChime: true,
-          now,
-        });
-        if (audioResult?.dispatched) {
-          researchLogger.record({
-            recordedAtMs: now,
-            eventType: 'hazard_detected',
-            sensorTimestampMs: dev?.lastTelemetryAt ?? null,
-            cameraFrameAgeMs: effectiveFrameAgeMs,
-            hazardDetectionLatencyMs:
-              dev?.lastTelemetryAt != null ? Math.max(0, now - dev.lastTelemetryAt) : null,
-            audioWarningLatencyMs: audioResult.latencyMs,
-            falseAlert: false,
-            navigationInterruption: isNavigating,
-            navigationState: currentNavState,
-            notes: `Local fail-safe proximity alert at ${distText}`,
-          });
-        }
-      }
-
-      nav.updatePerception({
-        now,
-        hazardLevel: fusion.forwardObstruction,
-        hazardReason:
-          fusion.forwardObstruction === 'critical' && fusion.forwardDistanceCm !== null
-            ? `Obstacle at ${Math.round(fusion.forwardDistanceCm)} cm`
-            : null,
-        visualFresh: effectiveCameraStatus === 'valid',
-        frameTimestamp: latestFrameTimestamp,
-        allowDirectionalGuidance: confidence.allowDirectionalGuidance,
-        failSafeSuspended: fsSuspend,
-        failSafeReason: fsReason,
-      });
-    }, 1000);
-
-    return () => {
-      window.clearInterval(timer);
-    };
-  }, []);
-
-  const pendingLivePromptRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (liveVoice.status === 'connected' && pendingLivePromptRef.current) {
-      const prompt = pendingLivePromptRef.current;
-      pendingLivePromptRef.current = null;
-      void liveVoice.sendTextTurn(prompt);
-    }
-  }, [liveVoice.status, liveVoice.sendTextTurn]);
-
-  const sendViaGeminiLive = useCallback(
-    async (prompt: string) => {
-      const clean = prompt.trim();
-      if (!clean) return;
-      if (liveVoice.status === 'connected') {
-        await liveVoice.sendTextTurn(clean);
-        return;
-      }
-      pendingLivePromptRef.current = clean;
-      stopSpeaking();
-      if (settingsRef.current.wakeWordEnabled) {
-        voice.disableWakeWord();
-      }
-      if (liveVoice.status !== 'connecting') {
-        await liveVoice.connect();
-      }
-    },
-    [liveVoice, voice]
-  );
-
   const handleToggleLiveVoice = useCallback(async () => {
     if (liveVoice.status === 'connected' || liveVoice.status === 'connecting') {
-      liveVoiceWasConnectedRef.current = false;
       liveVoice.disconnect();
       return;
     }
@@ -1431,41 +1005,6 @@ export default function App() {
     },
     [voice, liveVoice]
   );
-
-  const batteryWarningTrackerRef = useRef<BatteryWarningTracker | null>(null);
-  if (!batteryWarningTrackerRef.current) {
-    batteryWarningTrackerRef.current = new BatteryWarningTracker();
-  }
-  const [batteryWarning, setBatteryWarning] = useState<{
-    severity: 'low' | 'critical';
-    message: string;
-  } | null>(null);
-
-  const batteryStatus = useMemo(
-    () => resolveBatteryStatus(activeDevice),
-    [activeDevice]
-  );
-
-  useEffect(() => {
-    const tracker = batteryWarningTrackerRef.current;
-    if (!tracker) return;
-    const res = tracker.evaluateWarning(batteryStatus);
-    if (res.shouldWarn && res.severity && res.message) {
-      setBatteryWarning({ severity: res.severity, message: res.message });
-      priorityAudioRef.current?.dispatch({
-        text: res.message,
-        priority: res.severity === 'critical' ? 'emergency' : 'safety',
-        dedupeKey: `battery-warning-${res.severity}`,
-        cooldownMs: 120000,
-        playLocalChime: res.severity === 'critical',
-      });
-    } else if (
-      batteryStatus.alertLevel === 'normal' ||
-      batteryStatus.alertLevel === 'charging'
-    ) {
-      setBatteryWarning(null);
-    }
-  }, [batteryStatus]);
 
   // Derived header device status badge (strictly separated)
   const wearableBadge = !activeDevice || !activeDevice.connected
@@ -1584,61 +1123,6 @@ export default function App() {
             <span className="xs:hidden">{wearableBadge.label === 'No Hardware' ? 'No HW' : wearableBadge.label}</span>
           </span>
 
-          {/* Power Bank / Battery Life Percentage Indicator */}
-          {(() => {
-            const BattIcon = batteryStatus.charging
-              ? BatteryCharging
-              : batteryStatus.alertLevel === 'critical'
-              ? BatteryWarning
-              : batteryStatus.alertLevel === 'low'
-              ? BatteryLow
-              : Battery;
-            const battClasses =
-              batteryStatus.alertLevel === 'critical'
-                ? 'bg-destructive/15 text-destructive border-destructive/60 animate-pulse'
-                : batteryStatus.alertLevel === 'low'
-                ? 'bg-amber-500/15 text-amber-300 border-amber-500/60'
-                : batteryStatus.alertLevel === 'charging'
-                ? 'bg-success/15 text-success border-success/40'
-                : 'bg-secondary text-foreground border-border hover:border-primary';
-            const pct = batteryStatus.percent;
-            const segments = [15, 40, 65, 85];
-            return (
-              <button
-                type="button"
-                onClick={() => setActiveSection('device')}
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1.5 transition-colors ${battClasses}`}
-                title={batteryStatus.detail}
-                aria-label={batteryStatus.detail}
-              >
-                <BattIcon className="h-3.5 w-3.5 shrink-0" />
-                {pct !== null && (
-                  <span className="inline-flex items-end gap-0.5 h-2.5" aria-hidden="true">
-                    {segments.map((thresh) => {
-                      const lit = pct >= thresh;
-                      const barColor = !lit
-                        ? 'bg-muted-foreground/25'
-                        : batteryStatus.alertLevel === 'critical'
-                        ? 'bg-destructive'
-                        : batteryStatus.alertLevel === 'low'
-                        ? 'bg-amber-400'
-                        : batteryStatus.alertLevel === 'charging'
-                        ? 'bg-success'
-                        : 'bg-primary';
-                      return (
-                        <span
-                          key={thresh}
-                          className={`w-1 h-2.5 rounded-[1px] ${barColor}`}
-                        />
-                      );
-                    })}
-                  </span>
-                )}
-                <span className="tabular-nums">{batteryStatus.label}</span>
-              </button>
-            );
-          })()}
-
           {/* Clear AI Visual Analysis Status Badge */}
           <span
             className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1.5 ${
@@ -1707,30 +1191,6 @@ export default function App() {
       </header>
 
       <OfflineIndicator />
-
-      {batteryWarning && (
-        <div
-          role="alert"
-          className={`rounded-xl border px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs sm:text-sm font-bold ${
-            batteryWarning.severity === 'critical'
-              ? 'bg-destructive/15 border-destructive/60 text-destructive'
-              : 'bg-amber-500/15 border-amber-500/60 text-amber-300'
-          }`}
-        >
-          <div className="flex items-center gap-2">
-            <BatteryWarning className="h-4 w-4 shrink-0" />
-            <span>{batteryWarning.message}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setBatteryWarning(null)}
-            aria-label="Dismiss battery warning"
-            className="rounded-lg p-1 opacity-80 hover:opacity-100"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-      )}
 
       {/* Desktop Navigation Clearly Separating AI Assistant vs Wearable Companion */}
       <nav
@@ -1807,22 +1267,19 @@ export default function App() {
           />
 
           {/* Compact Telemetry Summary Strip below Camera */}
-          {(() => {
-            const liveFusion = evaluateSensorFusion(activeDevice);
-            return (
           <div className="rounded-xl bg-card border border-border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
             <span className="text-muted-foreground">
               Forward ToF:{' '}
               <strong className="text-foreground tabular-nums">
-                {liveFusion.forwardStatus === 'valid' && liveFusion.forwardDistanceCm != null
-                  ? `${Math.round(liveFusion.forwardDistanceCm)} cm`
+                {activeDevice?.connected && activeDevice.sensors.forwardDistanceCm != null
+                  ? `${activeDevice.sensors.forwardDistanceCm} cm`
                   : '—'}
               </strong>
             </span>
             <span className="text-muted-foreground">
               Downward:{' '}
               <strong className="text-foreground tabular-nums">
-                {liveFusion.downwardDropOffCapable && activeDevice?.sensors.downwardDistanceMm != null
+                {activeDevice?.connected && activeDevice.sensors.downwardDistanceMm != null
                   ? `${activeDevice.sensors.downwardDistanceMm} mm`
                   : '—'}
               </strong>
@@ -1834,14 +1291,103 @@ export default function App() {
               </strong>
             </span>
           </div>
-            );
-          })()}
         </div>
 
         {/* Right Column: Active Section Content */}
         <div className="lg:col-span-7 space-y-3">
           {activeSection === 'assistant' && (
             <div className="space-y-3">
+              {/* Clear Voice Assistant State & Hands-Free Status Bar */}
+              <div className="rounded-xl bg-card border border-border p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-bold ${currentVoiceMeta.classes}`}
+                    >
+                      <span
+                        className={`h-2 w-2 rounded-full ${
+                          currentVoiceMeta.pulse
+                            ? 'bg-current animate-ping'
+                            : voice.assistantState === 'error' ||
+                              voice.assistantState === 'permission_blocked'
+                            ? 'bg-destructive'
+                            : 'bg-current opacity-60'
+                        }`}
+                      />
+                      <span>{currentVoiceMeta.label}</span>
+                    </span>
+
+                    {voice.wakeActivatedNotice && (
+                      <span className="text-xs font-bold text-primary animate-pulse">
+                        "Hey SENTRA" detected
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    {isAudioSpeaking && (
+                      <button
+                        type="button"
+                        onClick={stopSpeaking}
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-destructive px-3 py-1.5 text-xs font-bold text-destructive-foreground"
+                      >
+                        <VolumeX className="h-3.5 w-3.5" />
+                        <span>Stop Speaking</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => handleToggleWakeWord(!settings.wakeWordEnabled)}
+                      disabled={!voice.compatibility.speechRecognitionSupported}
+                      className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-bold transition-colors disabled:opacity-40 ${
+                        settings.wakeWordEnabled
+                          ? 'bg-primary text-primary-foreground border-primary'
+                          : 'bg-secondary text-foreground border-border hover:border-primary'
+                      }`}
+                    >
+                      {settings.wakeWordEnabled ? (
+                        <Mic className="h-3.5 w-3.5" />
+                      ) : (
+                        <MicOff className="h-3.5 w-3.5" />
+                      )}
+                      <span>
+                        {settings.wakeWordEnabled ? 'Hey SENTRA: ON' : 'Enable "Hey SENTRA"'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                {voice.liveTranscript && (
+                  <p className="text-xs font-mono text-primary bg-primary/10 border border-primary/30 rounded-lg px-2.5 py-1.5">
+                    Hearing: "{voice.liveTranscript}"
+                  </p>
+                )}
+
+                {voice.voiceError && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-destructive/15 border border-destructive/40 px-3 py-2 text-xs text-destructive">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <AlertTriangle className="h-4 w-4 shrink-0" />
+                      <span className="break-words">{voice.voiceError}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={voice.restartMicrophone}
+                      className="inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-destructive px-2.5 py-1 text-xs font-bold text-destructive-foreground shrink-0"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      <span>Restart Mic</span>
+                    </button>
+                  </div>
+                )}
+
+                <p className="text-[11px] text-muted-foreground">
+                  {settings.wakeWordEnabled
+                    ? 'Say "Hey SENTRA" while this tab is open to start a real-time conversation.'
+                    : 'Camera preview stays on your device. Gemini AI analyzes a snapshot only when you ask a visual question.'}
+                </p>
+              </div>
+
               {/* Real-Time Two-Way Gemini 3.8 Live Conversation Bar */}
               <div className="rounded-xl bg-card border border-primary/40 p-3 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1927,6 +1473,52 @@ export default function App() {
                 )}
               </div>
 
+              {/* Spoken Response & Transcript Card */}
+              <section
+                aria-live="polite"
+                className="relative flex min-h-[6.5rem] flex-col justify-center rounded-xl bg-card border border-border p-4"
+              >
+                {spokenTranscript && (
+                  <p className="mb-1 text-sm font-semibold text-muted-foreground pr-20">
+                    You: <span className="text-foreground">"{spokenTranscript}"</span>
+                  </p>
+                )}
+
+                <p className="text-base sm:text-xl font-bold leading-relaxed text-foreground select-text pr-20">
+                  {isProcessing ? (
+                    <span className="flex items-center gap-2 text-primary">
+                      <Eye className="h-5 w-5" />
+                      <span>Observing and reasoning…</span>
+                    </span>
+                  ) : (
+                    assistantResponse
+                  )}
+                </p>
+
+                {!isProcessing && assistantResponse && (
+                  <div className="absolute right-3 top-3 flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => speakText(assistantResponse, settings.speechRate)}
+                      className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg p-2 text-muted-foreground hover:text-primary hover:bg-secondary transition-colors"
+                      aria-label="Replay spoken response"
+                      title="Speak again"
+                    >
+                      <RotateCcw className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={stopSpeaking}
+                      className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg p-2 text-muted-foreground hover:text-destructive hover:bg-secondary transition-colors"
+                      aria-label="Silence speech output"
+                      title="Stop speaking"
+                    >
+                      <VolumeX className="h-4 w-4" />
+                    </button>
+                  </div>
+                )}
+              </section>
+
               {/* Reach Guidance Card (when target is in arm's reach) */}
               {reachGuidance && reachGuidance.active && (
                 <div className="rounded-xl bg-emerald-950/40 border border-emerald-500/70 p-3.5 flex items-center justify-between gap-3">
@@ -1953,15 +1545,11 @@ export default function App() {
                 </div>
               )}
 
-              {/* Quick Voice Mode Actions (routed through Gemini 3.8 Live) */}
+              {/* Quick Voice Mode Actions */}
               <div className="grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
-                  onClick={() =>
-                    void sendViaGeminiLive(
-                      'Describe what is in front of me right now, including any obstacles and clock positions.'
-                    )
-                  }
+                  onClick={() => executeAnalysis('describe', '', null, 'scene_analysis')}
                   disabled={isProcessing}
                   className="flex min-h-[52px] items-center justify-center gap-2 rounded-xl bg-secondary p-3.5 text-sm sm:text-base font-bold border border-border hover:bg-card transition-colors disabled:opacity-60"
                 >
@@ -1979,9 +1567,7 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() =>
-                    void sendViaGeminiLive('Read any visible text in front of me right now.')
-                  }
+                  onClick={() => executeAnalysis('read', 'Read any visible text', null, 'scene_analysis')}
                   disabled={isProcessing}
                   className="flex min-h-[52px] items-center justify-center gap-2 rounded-xl bg-secondary p-3.5 text-sm sm:text-base font-bold border border-border hover:bg-card transition-colors disabled:opacity-60"
                 >
@@ -1991,8 +1577,11 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() =>
-                    void sendViaGeminiLive(
-                      'Remember the main objects and landmarks visible here right now using save_contextual_memory.'
+                    executeAnalysis(
+                      'remember',
+                      'Remember the main objects and landmarks visible here',
+                      null,
+                      'scene_analysis'
                     )
                   }
                   disabled={isProcessing}
@@ -2009,9 +1598,7 @@ export default function App() {
                   onSubmit={(e) => {
                     e.preventDefault();
                     if (quickFindValue.trim()) {
-                      void sendViaGeminiLive(
-                        `Help me find ${quickFindValue.trim()} in the live camera view and guide me to it.`
-                      );
+                      handleUserQuery(`Find ${quickFindValue.trim()}`);
                       setQuickFindValue('');
                       setShowQuickFindInput(false);
                     }
@@ -2077,12 +1664,7 @@ export default function App() {
                     onSubmit={(e) => {
                       e.preventDefault();
                       if (typedQuery.trim()) {
-                        const q = typedQuery.trim();
-                        if (liveVoice.status === 'connected') {
-                          void sendViaGeminiLive(q);
-                        } else {
-                          handleUserQuery(q);
-                        }
+                        handleUserQuery(typedQuery.trim());
                         setTypedQuery('');
                       }
                     }}
@@ -2161,9 +1743,6 @@ export default function App() {
               onStopMicTest={voice.stopMicTest}
               onToggleWakeWord={handleToggleWakeWord}
               onRestartMicrophone={voice.restartMicrophone}
-              navigationSnapshot={navSnapshot}
-              failSafeStatus={failSafeStatus}
-              frameStreamStats={frameStreamStats}
               onDeviceRegistered={(deviceId) => {
                 updateSettings({ ...settings, selectedWearableDeviceId: deviceId });
                 refreshAnalytics(null);

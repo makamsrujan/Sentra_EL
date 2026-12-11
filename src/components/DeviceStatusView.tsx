@@ -5,8 +5,6 @@ import {
   WifiOff,
   Battery,
   BatteryCharging,
-  BatteryLow,
-  BatteryWarning,
   Headphones,
   AlertTriangle,
   ShieldCheck,
@@ -22,7 +20,6 @@ import type { AnalyticsSummary, DeviceLiveState, SensorReadingStatus } from '../
 import { sendSimulatedFrame, sendSimulatedTelemetry } from '../services/deviceApi';
 import { generateDemoRoomDataUrl } from '../utils/demoRoom';
 import { evaluateSensorFusion } from '../utils/sensorFusion';
-import { resolveBatteryStatus } from '../utils/batteryMonitor';
 
 interface DeviceStatusViewProps {
   devices: DeviceLiveState[];
@@ -226,9 +223,9 @@ export const DeviceStatusView: React.FC<DeviceStatusViewProps> = ({
           <div className="rounded-xl bg-secondary p-3 border border-border/60">
             <div className="flex items-center justify-between text-xs text-muted-foreground">
               <span>Forward VL53L0X</span>
-              {fusion?.forwardStatus === 'valid' &&
-              fusion.forwardDistanceCm !== null &&
-              fusion.forwardDistanceCm < criticalCm ? (
+              {dev?.connected &&
+              dev.sensors.forwardDistanceCm !== null &&
+              dev.sensors.forwardDistanceCm < criticalCm ? (
                 <AlertTriangle className="h-4 w-4 text-destructive" />
               ) : (
                 <ShieldCheck className="h-4 w-4 text-muted-foreground" />
@@ -236,15 +233,15 @@ export const DeviceStatusView: React.FC<DeviceStatusViewProps> = ({
             </div>
             <p
               className={`text-2xl font-bold mt-1 font-mono tabular-nums ${
-                fusion?.forwardStatus === 'valid' &&
-                fusion.forwardDistanceCm !== null &&
-                fusion.forwardDistanceCm < criticalCm
+                dev?.connected &&
+                dev.sensors.forwardDistanceCm !== null &&
+                dev.sensors.forwardDistanceCm < criticalCm
                   ? 'text-destructive'
                   : 'text-foreground'
               }`}
             >
-              {fusion?.forwardStatus === 'valid' && fusion.forwardDistanceCm !== null
-                ? `${Math.round(fusion.forwardDistanceCm)} cm`
+              {dev?.connected && dev.capabilities.forwardToF && dev.sensors.forwardDistanceCm !== null
+                ? `${Math.round(dev.sensors.forwardDistanceCm)} cm`
                 : '—'}
             </p>
             <p className="text-[11px] text-muted-foreground">
@@ -265,9 +262,9 @@ export const DeviceStatusView: React.FC<DeviceStatusViewProps> = ({
               <ShieldCheck className="h-4 w-4 text-primary" />
             </div>
             <p className="text-xl font-bold text-foreground mt-1 font-mono tabular-nums">
-              {fusion?.imuStatus === 'valid' && fusion.headPitchDeg !== null
-                ? `${Math.round(fusion.headPitchDeg)}° Pitch`
-                : fusion?.imuStatus === 'valid'
+              {dev?.connected && dev.capabilities.imu && dev.sensors.headPitchDeg !== null
+                ? `${Math.round(dev.sensors.headPitchDeg)}° Pitch`
+                : dev?.connected && dev.capabilities.imu && dev.sensors.imu
                 ? 'Active'
                 : '—'}
             </p>
@@ -283,93 +280,38 @@ export const DeviceStatusView: React.FC<DeviceStatusViewProps> = ({
           </div>
 
           {/* Battery */}
-          {(() => {
-            const batt = resolveBatteryStatus(dev ?? null);
-            const isCrit = batt.alertLevel === 'critical';
-            const isLow = batt.alertLevel === 'low';
-            const CardIcon = batt.charging
-              ? BatteryCharging
-              : isCrit
-              ? BatteryWarning
-              : isLow
-              ? BatteryLow
-              : Battery;
-            return (
-              <div
-                className={`rounded-xl bg-secondary p-3 border ${
-                  isCrit
-                    ? 'border-destructive/60'
-                    : isLow
-                    ? 'border-amber-500/60'
-                    : 'border-border/60'
-                }`}
-              >
-                <div className="flex items-center justify-between text-xs text-muted-foreground">
-                  <span>Power / Battery</span>
-                  <CardIcon
-                    className={`h-4 w-4 ${
-                      batt.charging
-                        ? 'text-success'
-                        : isCrit
-                        ? 'text-destructive'
-                        : isLow
-                        ? 'text-amber-400'
-                        : 'text-primary'
-                    }`}
-                  />
-                </div>
-                <div className="flex items-center gap-2 mt-1">
-                  <p
-                    className={`text-2xl font-bold font-mono tabular-nums ${
-                      isCrit
-                        ? 'text-destructive'
-                        : isLow
-                        ? 'text-amber-300'
-                        : 'text-foreground'
-                    }`}
-                  >
-                    {!dev?.connected ? '—' : batt.label}
-                  </p>
-                  {dev?.connected && batt.percent !== null && (
-                    <span className="inline-flex items-end gap-0.5 h-3.5" aria-hidden="true">
-                      {[15, 40, 65, 85].map((thresh) => {
-                        const lit = (batt.percent ?? 0) >= thresh;
-                        return (
-                          <span
-                            key={thresh}
-                            className={`w-1.5 h-3.5 rounded-[2px] ${
-                              !lit
-                                ? 'bg-muted-foreground/25'
-                                : isCrit
-                                ? 'bg-destructive'
-                                : isLow
-                                ? 'bg-amber-400'
-                                : batt.charging
-                                ? 'bg-success'
-                                : 'bg-primary'
-                            }`}
-                          />
-                        );
-                      })}
-                    </span>
-                  )}
-                </div>
-                <p className="text-[11px] text-muted-foreground font-mono">
-                  {!dev?.connected
-                    ? 'Offline'
-                    : batt.source === 'wearable_percent' && batt.voltageV !== null
-                    ? `${batt.voltageV.toFixed(2)} V · ADC1 GPIO6`
-                    : batt.source === 'wearable_percent'
-                    ? 'Reported'
-                    : batt.source === 'wearable_lipo_adc' && batt.voltageV !== null
-                    ? `${batt.voltageV.toFixed(2)} V · ADC1 GPIO6`
-                    : batt.source === 'wearable_usb_5v'
-                    ? 'ADC1 GPIO6 (Measured)'
-                    : '5000mAh USB Bank (No Fuel Gauge)'}
-                </p>
-              </div>
-            );
-          })()}
+          <div className="rounded-xl bg-secondary p-3 border border-border/60">
+            <div className="flex items-center justify-between text-xs text-muted-foreground">
+              <span>Power / Battery</span>
+              {dev?.batteryCharging ? (
+                <BatteryCharging className="h-4 w-4 text-success" />
+              ) : (
+                <Battery className="h-4 w-4 text-primary" />
+              )}
+            </div>
+            <p className="text-2xl font-bold text-foreground mt-1 font-mono tabular-nums">
+              {!dev?.connected
+                ? '—'
+                : dev.batteryPercent !== null
+                ? `${Math.round(dev.batteryPercent)}%`
+                : dev.batteryVoltageV !== null && dev.batteryVoltageV !== undefined
+                ? `${dev.batteryVoltageV.toFixed(2)} V`
+                : '—'}
+            </p>
+            <p className="text-[11px] text-muted-foreground font-mono">
+              {!dev?.connected
+                ? 'Offline'
+                : dev.batteryPercent !== null &&
+                  dev.batteryVoltageV !== null &&
+                  dev.batteryVoltageV !== undefined
+                ? `${dev.batteryVoltageV.toFixed(2)} V · ADC1 GPIO6`
+                : dev.batteryPercent !== null
+                ? 'Reported'
+                : dev.batteryVoltageV !== null && dev.batteryVoltageV !== undefined
+                ? 'ADC1 GPIO6 (Measured)'
+                : '5000mAh USB Bank (No Fuel Gauge)'}
+            </p>
+          </div>
 
           {/* Optional Audio / Downward Depth */}
           <div className="rounded-xl bg-secondary p-3 border border-border/60">

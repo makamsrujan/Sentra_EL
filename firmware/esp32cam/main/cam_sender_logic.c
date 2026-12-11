@@ -52,21 +52,3 @@ uint32_t sentra_cam_retry_delay_ms(uint8_t attempt) {
     }
     return delay > 3000U ? 3000U : delay;
 }
-
-sentra_cam_stream_params_t sentra_cam_adapt_stream_params(
-    uint32_t upload_rtt_ms,
-    uint8_t consecutive_failures
-) {
-    sentra_cam_stream_params_t out = {
-        .jpeg_quality = 12U,
-        .frame_interval_ms = 600U,
-    };
-    if (consecutive_failures >= 3U || upload_rtt_ms >= 900U) {
-        out.jpeg_quality = 26U;
-        out.frame_interval_ms = 2000U;
-    } else if (consecutive_failures >= 1U || upload_rtt_ms >= 400U) {
-        out.jpeg_quality = 18U;
-        out.frame_interval_ms = 1200U;
-    }
-    return out;
-}

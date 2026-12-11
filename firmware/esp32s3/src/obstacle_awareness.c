@@ -24,8 +24,6 @@ const char *sentra_obstacle_level_to_string(sentra_obstacle_level_t level) {
     }
 }
 
-#include <math.h>
-
 sentra_obstacle_decision_t sentra_obstacle_evaluate(
     sentra_obstacle_tracker_t *tracker,
     const vl53l0x_reading_t *reading,
@@ -33,30 +31,13 @@ sentra_obstacle_decision_t sentra_obstacle_evaluate(
     const sentra_obstacle_config_t *config,
     int64_t now_ms
 ) {
-    return sentra_obstacle_evaluate_with_imu(tracker, reading, sensor_ready, NULL, config, now_ms);
-}
-
-sentra_obstacle_decision_t sentra_obstacle_evaluate_with_imu(
-    sentra_obstacle_tracker_t *tracker,
-    const vl53l0x_reading_t *reading,
-    bool sensor_ready,
-    const sentra_imu_context_t *imu_ctx,
-    const sentra_obstacle_config_t *config,
-    int64_t now_ms
-) {
     sentra_obstacle_decision_t out = {0};
-    out.hazard_timestamp_ms = now_ms;
     if (!tracker || !config) {
         out.current_level = SENTRA_OBSTACLE_UNKNOWN;
         return out;
     }
     if (!tracker->initialized) {
         sentra_obstacle_tracker_init(tracker);
-    }
-
-    if (imu_ctx && imu_ctx->valid) {
-        out.rapid_motion_detected = (imu_ctx->motion_magnitude > 110.0f);
-        out.steep_pitch_detected = (fabsf(imu_ctx->pitch_deg) > 40.0f);
     }
 
     out.previous_level = tracker->level;
@@ -139,12 +120,8 @@ sentra_obstacle_decision_t sentra_obstacle_evaluate_with_imu(
         if (out.previous_level != SENTRA_OBSTACLE_CRITICAL ||
             (now_ms - tracker->last_alert_ms) >= cooldown) {
             out.should_trigger_critical_alert = true;
-            out.should_transmit_hazard_event = true;
             tracker->last_alert_ms = now_ms;
         }
-    } else if (out.level_changed &&
-               (out.previous_level == SENTRA_OBSTACLE_CRITICAL || next == SENTRA_OBSTACLE_CAUTION)) {
-        out.should_transmit_hazard_event = true;
     }
 
     return out;

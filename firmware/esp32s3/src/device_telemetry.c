@@ -292,18 +292,9 @@ static esp_err_t post_telemetry(void) {
     return result;
 }
 
-static TaskHandle_t s_telemetry_task_handle = NULL;
-
-void sentra_telemetry_notify_hazard_event(void) {
-    if (s_telemetry_task_handle != NULL) {
-        xTaskNotifyGive(s_telemetry_task_handle);
-    }
-}
-
 void sentra_telemetry_task(void *argument) {
     (void)argument;
-    s_telemetry_task_handle = xTaskGetCurrentTaskHandle();
-    ESP_LOGI(TAG, "Telemetry task active (single-forward VL53L0X=%s, MPU6050/6500=%s, OV2640=%s, WM8960=%s).",
+    ESP_LOGI(TAG, "Telemetry task active (single-forward VL53L0X=%s, MPU6050=%s, OV2640=%s, WM8960=%s).",
              s_forward_tof_ready ? "yes" : "no",
              s_imu_ready ? "yes" : "no",
              s_camera_ready ? "yes" : "no",
@@ -320,8 +311,7 @@ void sentra_telemetry_task(void *argument) {
                 ESP_LOGW(TAG, "Device heartbeat failed: %s", esp_err_to_name(result));
             }
         }
-        /* Wait for periodic interval OR immediate wakeup from sensor_safety_task on hazard event */
-        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(delay_ms));
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
     }
 }
 

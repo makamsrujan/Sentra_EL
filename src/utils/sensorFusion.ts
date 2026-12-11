@@ -197,7 +197,7 @@ export function evaluateSensorFusion(
     forwardDistanceCm: forwardStatus === 'valid' ? forwardDist : null,
     imuStatus,
     imuCalibrated,
-    headPitchDeg: imuStatus === 'valid' ? (device.sensors.headPitchDeg ?? null) : null,
+    headPitchDeg: device.sensors.headPitchDeg ?? null,
     headMotionLevel,
     cameraStatus,
     vl53l5cxStatus,

@@ -260,17 +260,6 @@ static void sensor_safety_task(void *pvParameters) {
             }
         }
 
-        sentra_imu_context_t imu_ctx = {0};
-        if (s_imu_ready) {
-            sentra_mpu_sample_t safety_imu = {0};
-            if (sentra_mpu6050_read(I2C_NUM_0, &safety_imu) == ESP_OK && safety_imu.valid) {
-                imu_ctx.valid = true;
-                imu_ctx.calibrated = safety_imu.calibrated;
-                imu_ctx.pitch_deg = safety_imu.pitch_deg;
-                imu_ctx.motion_magnitude = safety_imu.motion_magnitude;
-            }
-        }
-
         const sentra_obstacle_config_t eval_cfg = {
             .critical_cm = cfg.proximity_critical_cm,
             .caution_cm = cfg.proximity_caution_cm,
@@ -278,14 +267,10 @@ static void sensor_safety_task(void *pvParameters) {
             .alert_cooldown_ms = SENTRA_ALERT_COOLDOWN_MS,
             .invalid_suppress_count = 3,
         };
-        sentra_obstacle_decision_t decision = sentra_obstacle_evaluate_with_imu(
-            &obstacle_tracker, &reading, s_forward_tof_ready, &imu_ctx, &eval_cfg, now_ms
+        sentra_obstacle_decision_t decision = sentra_obstacle_evaluate(
+            &obstacle_tracker, &reading, s_forward_tof_ready, &eval_cfg, now_ms
         );
         sentra_telemetry_update_forward_tof(&reading, decision.current_level);
-
-        if (decision.should_transmit_hazard_event) {
-            sentra_telemetry_notify_hazard_event();
-        }
 
         if (decision.should_trigger_critical_alert && local_alerts_is_available()) {
             (void)local_alerts_play(SENTRA_ALERT_OBSTACLE_CLOSE);

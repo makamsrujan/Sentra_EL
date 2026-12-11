@@ -543,58 +543,6 @@ static void test_14_battery_adc_voltage_reader(void) {
     assert(r.valid == false);
 }
 
-static void test_15_imu_integrated_obstacle_decision(void) {
-    sentra_obstacle_tracker_t tracker;
-    sentra_obstacle_tracker_init(&tracker);
-
-    const sentra_obstacle_config_t cfg = {
-        .critical_cm = 45,
-        .caution_cm = 100,
-        .hysteresis_cm = 10,
-        .alert_cooldown_ms = 3000,
-        .invalid_suppress_count = 3,
-    };
-
-    vl53l0x_reading_t r = {
-        .valid = true,
-        .raw_mm = 300,
-        .distance_cm = 30.0f,
-        .status = VL53L0X_STATUS_OK,
-        .timestamp_ms = 1000,
-    };
-
-    sentra_imu_context_t imu_rapid_steep = {
-        .valid = true,
-        .calibrated = true,
-        .pitch_deg = 48.0f,
-        .motion_magnitude = 145.0f,
-    };
-
-    sentra_obstacle_decision_t d = sentra_obstacle_evaluate_with_imu(
-        &tracker, &r, true, &imu_rapid_steep, &cfg, 1000
-    );
-    assert(d.current_level == SENTRA_OBSTACLE_CRITICAL);
-    assert(d.should_trigger_critical_alert == true);
-    assert(d.should_transmit_hazard_event == true);
-    assert(d.rapid_motion_detected == true);
-    assert(d.steep_pitch_detected == true);
-
-    /* Steady motion + level pitch clears rapid/steep flags and triggers transition event when dropping to caution */
-    r.raw_mm = 700;
-    r.distance_cm = 70.0f;
-    sentra_imu_context_t imu_steady = {
-        .valid = true,
-        .calibrated = true,
-        .pitch_deg = 5.0f,
-        .motion_magnitude = 8.0f,
-    };
-    d = sentra_obstacle_evaluate_with_imu(&tracker, &r, true, &imu_steady, &cfg, 1500);
-    assert(d.current_level == SENTRA_OBSTACLE_CAUTION);
-    assert(d.rapid_motion_detected == false);
-    assert(d.steep_pitch_detected == false);
-    assert(d.should_transmit_hazard_event == true);
-}
-
 int main(int argc, char **argv) {
     int dump_json = (argc > 1 && strcmp(argv[1], "--dump-json") == 0);
 
@@ -612,10 +560,9 @@ int main(int argc, char **argv) {
     test_12_telemetry_serialization_missing_and_valid(dump_json);
     test_13_discrete_audio_i2s_and_pin_profile();
     test_14_battery_adc_voltage_reader();
-    test_15_imu_integrated_obstacle_decision();
 
     if (!dump_json) {
-        printf("PASS: all 15 ESP32-S3 firmware pre-hardware unit tests passed.\n");
+        printf("PASS: all 14 ESP32-S3 firmware pre-hardware unit tests passed.\n");
     }
     return 0;
 }

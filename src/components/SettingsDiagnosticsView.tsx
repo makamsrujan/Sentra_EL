@@ -26,11 +26,6 @@ import { GeminiDiagnosticResult, SentraSettings, SystemHealthStatus } from '../t
 import type { DeviceLiveState, DeviceRuntimeConfig } from '../types/deviceProtocol';
 import { speakText } from '../utils/audio';
 import { evaluateSensorFusion, DEFAULT_DEVICE_RUNTIME_CONFIG } from '../utils/sensorFusion';
-import { evaluatePerceptionConfidence } from '../utils/confidencePerception';
-import { researchLogger } from '../utils/researchLogger';
-import type { FailSafeEvaluation } from '../utils/failSafeManager';
-import type { NavigationSnapshot } from '../utils/navigationEngine';
-import type { CameraStreamStats } from '../utils/cameraStreamOptimizer';
 import {
   clearStoredTelemetryEvents,
   fetchDeviceConfig,
@@ -74,9 +69,6 @@ interface SettingsDiagnosticsViewProps {
   onStopMicTest: () => void;
   onToggleWakeWord: (enabled: boolean) => void | Promise<unknown>;
   onRestartMicrophone: () => void | Promise<unknown>;
-  navigationSnapshot?: NavigationSnapshot | null;
-  failSafeStatus?: FailSafeEvaluation | null;
-  frameStreamStats?: CameraStreamStats | null;
   onDeviceRegistered?: (deviceId: string) => void;
 }
 
@@ -96,9 +88,6 @@ export const SettingsDiagnosticsView: React.FC<SettingsDiagnosticsViewProps> = (
   onStopMicTest,
   onToggleWakeWord,
   onRestartMicrophone,
-  navigationSnapshot,
-  failSafeStatus,
-  frameStreamStats,
   onDeviceRegistered,
 }) => {
   const firebase = useFirebase();
@@ -109,8 +98,6 @@ export const SettingsDiagnosticsView: React.FC<SettingsDiagnosticsViewProps> = (
   const [geminiDiag, setGeminiDiag] = useState<GeminiDiagnosticResult | null>(null);
   const [checkingGemini, setCheckingGemini] = useState(false);
   const [geminiDiagError, setGeminiDiagError] = useState<string | null>(null);
-  const [devDiagnosticsOpen, setDevDiagnosticsOpen] = useState(false);
-  const [researchTick, setResearchTick] = useState(0);
 
   const [operatorToken, setOperatorToken] = useState<string>(() => {
     try {
@@ -1134,121 +1121,6 @@ export const SettingsDiagnosticsView: React.FC<SettingsDiagnosticsViewProps> = (
         {clearEventsError && (
           <p className="text-xs font-mono text-destructive">{clearEventsError}</p>
         )}
-      </div>
-
-      {/* Developer-Only Research & Closed-Loop Diagnostics (hidden by default; does not alter main UI) */}
-      <div className="rounded-2xl border border-border bg-card p-5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <p className="font-bold text-sm text-foreground">Developer Diagnostics Mode (Research Instrumentation)</p>
-            <p className="text-xs text-muted-foreground">
-              Inspect closed-loop perception confidence, latency metrics, false-alert flags, and export CSV logs.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              setDevDiagnosticsOpen((v) => !v);
-              setResearchTick((t) => t + 1);
-            }}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-secondary border border-border px-3 py-1.5 text-xs font-bold"
-          >
-            {devDiagnosticsOpen ? 'Hide Developer Mode' : 'Enable Developer Mode'}
-          </button>
-        </div>
-
-        {devDiagnosticsOpen && (() => {
-          void researchTick;
-          const fusion = evaluateSensorFusion(activeDevice);
-          const confidence = evaluatePerceptionConfidence({
-            fusion,
-            frameAgeMs: cameraDiagnostics?.wearableFrameAgeMs ?? activeDevice?.frameAgeMs ?? null,
-          });
-          const summary = researchLogger.getSummary();
-          return (
-            <div className="space-y-3 pt-2 border-t border-border/60 text-xs">
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 font-mono">
-                <div className="rounded-lg bg-secondary/40 p-2.5">
-                  <p className="text-[10px] text-muted-foreground uppercase">Confidence</p>
-                  <p className="font-bold text-foreground">{confidence.score} ({confidence.tier})</p>
-                </div>
-                <div className="rounded-lg bg-secondary/40 p-2.5">
-                  <p className="text-[10px] text-muted-foreground uppercase">Guidance Allowed</p>
-                  <p className="font-bold text-foreground">{confidence.allowDirectionalGuidance ? 'YES' : 'NO (Conservative)'}</p>
-                </div>
-                <div className="rounded-lg bg-secondary/40 p-2.5">
-                  <p className="text-[10px] text-muted-foreground uppercase">Navigation State</p>
-                  <p className="font-bold text-foreground truncate">
-                    {navigationSnapshot?.state ?? 'IDLE'}
-                    {navigationSnapshot?.destination ? ` → ${navigationSnapshot.destination}` : ''}
-                  </p>
-                </div>
-                <div className="rounded-lg bg-secondary/40 p-2.5">
-                  <p className="text-[10px] text-muted-foreground uppercase">Fail-Safe Status</p>
-                  <p className="font-bold text-foreground">
-                    {failSafeStatus?.degraded
-                      ? `DEGRADED (${failSafeStatus.activeFaults.join(', ')})`
-                      : 'NOMINAL'}
-                  </p>
-                </div>
-                <div className="rounded-lg bg-secondary/40 p-2.5">
-                  <p className="text-[10px] text-muted-foreground uppercase">Frame Stream (Acc / Stale / Dup)</p>
-                  <p className="font-bold text-foreground">
-                    {frameStreamStats
-                      ? `${frameStreamStats.acceptedCount} / ${frameStreamStats.staleDroppedCount} / ${frameStreamStats.duplicateDroppedCount}`
-                      : '0 / 0 / 0'}
-                  </p>
-                </div>
-                <div className="rounded-lg bg-secondary/40 p-2.5">
-                  <p className="text-[10px] text-muted-foreground uppercase">Logged / Int / False</p>
-                  <p className="font-bold text-foreground">
-                    {summary.totalEntries} / {summary.navigationInterruptionCount} / {summary.falseAlertCount}
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const csv = researchLogger.exportCsv();
-                    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = `sentra-research-log-${Date.now()}.csv`;
-                    a.click();
-                    URL.revokeObjectURL(url);
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-primary text-primary-foreground px-3 py-1.5 text-xs font-bold"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  <span>Export CSV Log</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    researchLogger.markLastAlertAsFalse();
-                    setResearchTick((t) => t + 1);
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-secondary border border-border px-3 py-1.5 text-xs font-bold"
-                >
-                  Flag Last Alert as False
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    researchLogger.clear();
-                    setResearchTick((t) => t + 1);
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-destructive/15 border border-destructive/40 text-destructive px-3 py-1.5 text-xs font-bold"
-                >
-                  Clear Research Log
-                </button>
-              </div>
-            </div>
-          );
-        })()}
       </div>
     </div>
   );

@@ -35,19 +35,6 @@ bool sentra_cam_validate_jpeg(const uint8_t *buf, size_t len);
  */
 uint32_t sentra_cam_retry_delay_ms(uint8_t attempt);
 
-typedef struct {
-    uint8_t jpeg_quality;
-    uint32_t frame_interval_ms;
-} sentra_cam_stream_params_t;
-
-/**
- * @brief Adapt JPEG quality and frame interval to observed upload RTT and failures.
- */
-sentra_cam_stream_params_t sentra_cam_adapt_stream_params(
-    uint32_t upload_rtt_ms,
-    uint8_t consecutive_failures
-);
-
 #ifdef __cplusplus
 }
 #endif
