@@ -41,11 +41,22 @@ typedef struct {
 } sentra_obstacle_tracker_t;
 
 typedef struct {
+    bool valid;
+    bool calibrated;
+    float pitch_deg;
+    float motion_magnitude;
+} sentra_imu_context_t;
+
+typedef struct {
     sentra_obstacle_level_t previous_level;
     sentra_obstacle_level_t current_level;
     bool level_changed;
     bool should_trigger_critical_alert;
+    bool should_transmit_hazard_event;
+    bool rapid_motion_detected;
+    bool steep_pitch_detected;
     float evaluated_distance_cm;
+    int64_t hazard_timestamp_ms;
 } sentra_obstacle_decision_t;
 
 void sentra_obstacle_tracker_init(sentra_obstacle_tracker_t *tracker);
@@ -54,6 +65,15 @@ sentra_obstacle_decision_t sentra_obstacle_evaluate(
     sentra_obstacle_tracker_t *tracker,
     const vl53l0x_reading_t *reading,
     bool sensor_ready,
+    const sentra_obstacle_config_t *config,
+    int64_t now_ms
+);
+
+sentra_obstacle_decision_t sentra_obstacle_evaluate_with_imu(
+    sentra_obstacle_tracker_t *tracker,
+    const vl53l0x_reading_t *reading,
+    bool sensor_ready,
+    const sentra_imu_context_t *imu_ctx,
     const sentra_obstacle_config_t *config,
     int64_t now_ms
 );

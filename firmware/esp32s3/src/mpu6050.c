@@ -84,10 +84,12 @@ esp_err_t sentra_mpu6050_init(i2c_port_t bus) {
     esp_err_t err = sentra_i2c_read_regs(bus, MPU_ADDR, MPU_REG_WHO_AM_I, &who, 1);
     if (err != ESP_OK) return err;
     ESP_LOGI(TAG, "WHO_AM_I = 0x%02X", (unsigned int)who);
-    if ((who & 0x7E) != 0x68 && who != 0x74)
+    if ((who & 0x7E) != 0x68 && who != 0x70 && who != 0x74)
         return ESP_ERR_INVALID_RESPONSE;
 
-    if (who == 0x74) {
+    if (who == 0x70) {
+        ESP_LOGI(TAG, "MPU6500 (WHO_AM_I=0x70) detected; running in register-compatible 6-axis mode");
+    } else if (who == 0x74) {
         ESP_LOGW(TAG, "MPU variant 0x74 detected; testing compatible mode");
     }
 
