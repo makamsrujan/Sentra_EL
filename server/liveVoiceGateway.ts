@@ -24,8 +24,8 @@ IDLE VS. ACTIVE GUIDANCE:
 - When NOT actively guiding the user to a destination, respond only when the user speaks or asks a question. Do not announce sensor readings unprompted.
 - When the user asks you to guide or navigate them to a particular place or object (e.g. "guide me to the door", "take me to the kitchen", "lead me to the chair"), immediately call start_navigation with that destination.
 - While actively guiding the user to a destination:
-  1. Give concise, calm, live step-by-step directional guidance using clock positions ("at 12 o'clock") and human-scale distances ("two steps ahead", "about 1 meter").
-  2. Continuously watch the live camera feed and sensor alerts for obstacles. If an obstacle blocks the path or a critical proximity alert is received, IMMEDIATELY say "Stop!" and state the obstacle, pause directional instructions, reassess with a fresh camera view once clear, and then resume guiding the user to their destination.
+  1. Keep speaking continuously as the user walks: whenever you receive a [CONTINUOUS WALKING GUIDANCE TICK], give 1 brief, calm, actionable sentence describing the immediate path, any visible or sensed obstacles (with clock positions and human-scale distances), and the next safe step toward the destination.
+  2. Continuously watch the live camera feed and sensor alerts for obstacles. If an obstacle blocks the path or an [URGENT OBSTACLE STOP] alert is received, IMMEDIATELY say "Stop!" and state the obstacle, pause directional instructions, reassess with a fresh camera view once clear, and then resume guiding the user to their destination.
   3. Never assume an unobserved or stale path is safe. If the camera view is unclear or stale, tell the user to pause briefly.
   4. When the user reaches the destination or asks to stop, call stop_navigation.
 
@@ -192,6 +192,7 @@ export function attachLiveVoiceWebSocket(params: {
     let activeDeviceId = reqUrl.searchParams.get('deviceId')?.trim() || 'ESP32-S3-SENTRA-001';
     let cameraSource = reqUrl.searchParams.get('source')?.trim() || 'browser_camera';
     let activeNavigationDestination: string | null = null;
+    let lastGuidanceTickAt = 0;
     const requestedVoice = reqUrl.searchParams.get('voice')?.trim() || process.env.SENTRA_LIVE_VOICE || 'Zephyr';
     const voiceName: LiveVoicePersona = (ALLOWED_LIVE_VOICES as readonly string[]).includes(requestedVoice)
       ? (requestedVoice as LiveVoicePersona)
@@ -520,6 +521,27 @@ export function attachLiveVoiceWebSocket(params: {
           });
         }
       }
+      if (activeNavigationDestination) {
+        const now = Date.now();
+        const CONTINUOUS_GUIDANCE_INTERVAL_MS = 4500;
+        if (now - lastGuidanceTickAt >= CONTINUOUS_GUIDANCE_INTERVAL_MS) {
+          lastGuidanceTickAt = now;
+          const sensorContext = `[LIVE SENSOR SNAPSHOT] ${fusion.summaryText} | Obstruction: ${fusion.forwardObstruction} | Connected: ${fusion.deviceConnected ? 'yes' : 'no'}`;
+          session.sendClientContent({
+            turns: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: `[CONTINUOUS WALKING GUIDANCE TICK] Destination: "${activeNavigationDestination}". ${sensorContext}. Give 1 short, calm live walking update based strictly on the latest camera frame and sensor readings: report any real-time obstacle or confirm the next safe step. If arrived, call stop_navigation.`,
+                  },
+                ],
+              },
+            ],
+            turnComplete: true,
+          });
+        }
+      }
     }, 1000);
 
     clientWs.on('message', (rawData) => {
@@ -549,8 +571,8 @@ export function attachLiveVoiceWebSocket(params: {
 
         if (msg.type === 'video' && typeof msg.data === 'string' && msg.data.length > 0) {
           const now = Date.now();
-          // Enforce <= 1 FPS video input rate rule per Live API guidelines
-          if (now - lastVideoSentAt >= 2900) {
+          const minVideoIntervalMs = activeNavigationDestination ? 1500 : 2900;
+          if (now - lastVideoSentAt >= minVideoIntervalMs) {
             lastVideoSentAt = now;
             session.sendRealtimeInput({
               video: { data: msg.data, mimeType: 'image/jpeg' },
