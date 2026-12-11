@@ -1098,6 +1098,11 @@ export default function App() {
             ? `${Math.round(evt.distanceCm)} centimeters`
             : 'close range';
         const nav = navigationEngineRef.current;
+        const preSnap = nav?.getSnapshot();
+        const isGuiding = Boolean(
+          evt.activeDestination ||
+            (preSnap && preSnap.state !== 'IDLE' && preSnap.state !== 'ARRIVED')
+        );
         const navSnap = nav?.updatePerception({
           now,
           hazardLevel: 'critical',
@@ -1106,13 +1111,15 @@ export default function App() {
           frameTimestamp: null,
           allowDirectionalGuidance: false,
         });
-        const audioResult = priorityAudioRef.current?.dispatch({
-          text: `Stop! Obstacle ahead at ${distText}.`,
-          priority: 'emergency',
-          dedupeKey: 'live-proximity-critical',
-          playLocalChime: true,
-          now,
-        });
+        const audioResult = isGuiding
+          ? priorityAudioRef.current?.dispatch({
+              text: `Stop! Obstacle ahead at ${distText}.`,
+              priority: 'emergency',
+              dedupeKey: 'live-proximity-critical',
+              playLocalChime: true,
+              now,
+            })
+          : undefined;
         researchLogger.record({
           recordedAtMs: now,
           eventType: 'hazard_detected',
@@ -1124,7 +1131,7 @@ export default function App() {
               : null,
           audioWarningLatencyMs: audioResult?.latencyMs ?? null,
           falseAlert: false,
-          navigationInterruption: Boolean(evt.activeDestination || navSnap?.state === 'HAZARD_STOP'),
+          navigationInterruption: isGuiding,
           navigationState: navSnap?.state ?? null,
           notes: `PROXIMITY_CRITICAL at ${distText}`,
         });
@@ -1212,11 +1219,8 @@ export default function App() {
       });
 
       const currentNavState = nav.getSnapshot().state;
-      const sessionActive =
-        (currentNavState !== 'IDLE' && currentNavState !== 'ARRIVED') ||
-        !isOnlineRef.current ||
-        liveVoiceWasConnectedRef.current ||
-        hardwareWasConnectedRef.current;
+      const isNavigating = currentNavState !== 'IDLE' && currentNavState !== 'ARRIVED';
+      const sessionActive = isNavigating || liveVoiceWasConnectedRef.current;
 
       let fsSuspend = false;
       let fsReason: string | null = null;
@@ -1270,7 +1274,7 @@ export default function App() {
             hazardDetectionLatencyMs: null,
             audioWarningLatencyMs: audioResult?.latencyMs ?? null,
             falseAlert: false,
-            navigationInterruption: fsEval.suspendNavigation && currentNavState !== 'IDLE',
+            navigationInterruption: fsEval.suspendNavigation && isNavigating,
             navigationState: currentNavState,
             notes: `Faults=[${fsEval.activeFaults.join(',')}] ${fsEval.announcement}`,
           });
@@ -1282,10 +1286,14 @@ export default function App() {
             sendNavControlRef.current?.('pause', fsEval.announcement);
           }
         }
+      } else {
+        failSafe.reset();
+        setFailSafeStatus((prev) => (prev === null ? prev : null));
       }
 
-      // Local proximity warning fallback whenever Gemini Live is disconnected but wearable telemetry + audio remain available
+      // Local proximity warning fallback whenever active navigation loses Gemini Live while wearable telemetry + audio remain available
       if (
+        isNavigating &&
         liveVoiceStatusRef.current !== 'connected' &&
         fusion.deviceConnected &&
         fusion.forwardStatus === 'valid' &&
@@ -1312,7 +1320,7 @@ export default function App() {
               dev?.lastTelemetryAt != null ? Math.max(0, now - dev.lastTelemetryAt) : null,
             audioWarningLatencyMs: audioResult.latencyMs,
             falseAlert: false,
-            navigationInterruption: currentNavState !== 'IDLE',
+            navigationInterruption: isNavigating,
             navigationState: currentNavState,
             notes: `Local fail-safe proximity alert at ${distText}`,
           });
