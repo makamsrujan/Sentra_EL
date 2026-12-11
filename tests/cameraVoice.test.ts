@@ -115,6 +115,16 @@ describe('SENTRA "Hey SENTRA" Wake Word, State Machine & Multi-Segment Handling'
     expect(parsedBottle.detected).toBe(true);
     expect(parsedBottle.command).toBe('find my bottle');
     expect(parseVoiceIntent(parsedBottle.command)).toMatchObject({ mode: 'find', goal: 'bottle' });
+
+    for (const variant of [
+      'Hey central, what is ahead of me?',
+      'Hey Sandra find my keys',
+      'OK center describe the room',
+      'Hi senta',
+    ]) {
+      const res = extractWakePhraseCommand(variant);
+      expect(res.detected).toBe(true);
+    }
   });
 
   it('enforces event-driven voice states and never reports wake_listening before onstart fires', () => {

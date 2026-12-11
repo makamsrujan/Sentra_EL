@@ -43,7 +43,7 @@ export interface VoiceCompatibilityInfo {
 
 const INTERRUPT_REGEX = /\b(stop|cancel|never mind|be quiet|stop talking|stop speaking|pause)\b/i;
 const WAKE_PHRASE_REGEX =
-  /\b(?:hey|okay|ok)\s*,?\s*(?:sentra|centra|sendra)\b[\s,.:;!?-]*(.*)$/i;
+  /\b(?:hey|okay|ok|hi)\s*,?\s*(?:sentra|centra|sendra|central|center|sandra|senta|sentera|sintra|sencha|cendra)\b[\s,.:;!?-]*(.*)$/i;
 
 /**
  * Pure parser that detects "Hey SENTRA" wake phrases across full or multi-segment transcripts,
@@ -275,6 +275,7 @@ interface UseVoiceAssistantOptions {
   isProcessing: boolean;
   isSpeaking: boolean;
   onCommand: (commandText: string) => void | Promise<void>;
+  onWakeDetected?: () => void | Promise<void>;
   onInterrupt: () => void;
   onUnsupportedFallback?: () => void;
 }
@@ -286,6 +287,7 @@ export function useVoiceAssistant({
   isProcessing,
   isSpeaking,
   onCommand,
+  onWakeDetected,
   onInterrupt,
   onUnsupportedFallback,
 }: UseVoiceAssistantOptions) {
@@ -324,6 +326,8 @@ export function useVoiceAssistant({
 
   const onCommandRef = useRef(onCommand);
   onCommandRef.current = onCommand;
+  const onWakeDetectedRef = useRef(onWakeDetected);
+  onWakeDetectedRef.current = onWakeDetected;
   const onInterruptRef = useRef(onInterrupt);
   onInterruptRef.current = onInterrupt;
   const onUnsupportedFallbackRef = useRef(onUnsupportedFallback);
@@ -593,6 +597,22 @@ export function useVoiceAssistant({
 
           if (parsed.detected) {
             flashWakeActivated();
+
+            if (onWakeDetectedRef.current) {
+              wakeOffsetRef.current = event.results.length;
+              cleanupRecognition();
+              setMode('idle');
+              setLiveTranscript('');
+              if (audioFeedbackRef.current) {
+                playChime('start_listen');
+              }
+              onWakeWordEnabledChange(false);
+              setTimeout(() => {
+                void onWakeDetectedRef.current?.();
+              }, 150);
+              return;
+            }
+
             setLiveTranscript(parsed.command ? parsed.command : 'Hey SENTRA…');
 
             if (wakeSettleTimerRef.current) {
@@ -634,20 +654,27 @@ export function useVoiceAssistant({
               return;
             }
 
-            // User said standalone "Hey SENTRA" without trailing command yet
-            if (latestSegmentFinal) {
+            // User said standalone "Hey SENTRA" without trailing command yet.
+            // Delay starting the command session briefly after aborting wake recognition
+            // so the browser releases its SpeechRecognition instance cleanly.
+            const handoffToCommand = () => {
               wakeOffsetRef.current = event.results.length;
               cleanupRecognition();
               setLiveTranscript('');
-              startSession('command');
+              const handoffSessionId = sessionIdRef.current;
+              restartTimerRef.current = setTimeout(() => {
+                if (sessionIdRef.current !== handoffSessionId) return;
+                startSession('command');
+              }, 180);
+            };
+
+            if (latestSegmentFinal) {
+              handoffToCommand();
             } else {
               // Give 900ms in case user continues speaking "...what is around me?" in the next interim chunk
               wakeSettleTimerRef.current = setTimeout(() => {
                 if (sessionIdRef.current !== mySessionId) return;
-                wakeOffsetRef.current = event.results.length;
-                cleanupRecognition();
-                setLiveTranscript('');
-                startSession('command');
+                handoffToCommand();
               }, 900);
             }
           } else if (latestSegmentFinal && event.results.length - wakeOffsetRef.current > 8) {
@@ -812,6 +839,8 @@ export function useVoiceAssistant({
       try {
         const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
         micStream.getTracks().forEach((t) => t.stop());
+        // Give the OS/browser audio stack a brief moment to release the mic before SpeechRecognition starts
+        await new Promise((resolve) => setTimeout(resolve, 150));
       } catch (err: any) {
         const name = err?.name || '';
         const classified = classifySpeechError(

@@ -919,6 +919,17 @@ export default function App() {
     [updateSettings]
   );
 
+  const liveVoiceConnectRef = useRef<(() => Promise<void>) | null>(null);
+  const liveVoiceStatusRef = useRef<string>('idle');
+
+  const handleWakeDetected = useCallback(() => {
+    stopSpeaking();
+    if (liveVoiceStatusRef.current === 'connected' || liveVoiceStatusRef.current === 'connecting') {
+      return;
+    }
+    void liveVoiceConnectRef.current?.();
+  }, []);
+
   const voice = useVoiceAssistant({
     wakeWordEnabled: settings.wakeWordEnabled,
     onWakeWordEnabledChange: handleWakeWordEnabledChange,
@@ -926,6 +937,7 @@ export default function App() {
     isProcessing,
     isSpeaking: isAudioSpeaking,
     onCommand: handleUserQuery,
+    onWakeDetected: handleWakeDetected,
     onInterrupt: handleVoiceInterrupt,
     onUnsupportedFallback: () => setShowTextInput(true),
   });
@@ -964,6 +976,9 @@ export default function App() {
       }
     },
   });
+
+  liveVoiceConnectRef.current = liveVoice.connect;
+  liveVoiceStatusRef.current = liveVoice.status;
 
   const handleToggleLiveVoice = useCallback(async () => {
     if (liveVoice.status === 'connected' || liveVoice.status === 'connecting') {
@@ -1368,7 +1383,7 @@ export default function App() {
 
                 <p className="text-[11px] text-muted-foreground">
                   {settings.wakeWordEnabled
-                    ? 'Say "Hey SENTRA" followed by your question while this tab is open. Say "Stop" or "Be quiet" to interrupt.'
+                    ? 'Say "Hey SENTRA" while this tab is open to start a real-time conversation.'
                     : 'Camera preview stays on your device. Gemini AI analyzes a snapshot only when you ask a visual question.'}
                 </p>
               </div>
