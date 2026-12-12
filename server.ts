@@ -467,7 +467,7 @@ export function createSentraApp(options?: {
     });
     res.flushHeaders();
     let lastFrame: Buffer | null = null;
-    const idle = setTimeout(() => res.end(), 6000);
+    const idle = setTimeout(() => res.end(), 30000);
     const sendLatest = () => {
       if (res.writableNeedDrain || res.destroyed || res.writableEnded) return;
       const latest = gateway.getLatestFrame(deviceId);

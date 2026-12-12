@@ -135,7 +135,7 @@ export const CameraView = forwardRef<CameraViewHandle, CameraViewProps>(
     const wearableFrames = useWearableFrames({
       deviceId: wearableDeviceId,
       enabled: cameraSource === 'esp32_camera',
-      pollIntervalMs: 900,
+      pollIntervalMs: 250,
     });
 
     // Track viewport container pixel size for exact object-fit: cover bounding box projection

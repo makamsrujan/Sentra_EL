@@ -65,12 +65,14 @@ export function useWearableFrames({
 
   const objectUrlRef = useRef<string | null>(null);
   const latestBlobRef = useRef<Blob | null>(null);
+  const lastArrivalLocalMsRef = useRef<number | null>(null);
   const revokeCurrentUrl = useCallback(() => {
     if (objectUrlRef.current) {
       URL.revokeObjectURL(objectUrlRef.current);
       objectUrlRef.current = null;
     }
     latestBlobRef.current = null;
+    lastArrivalLocalMsRef.current = null;
   }, []);
 
   useEffect(() => {
@@ -113,15 +115,16 @@ export function useWearableFrames({
                   continue;
                 }
                 const old = objectUrlRef.current;
+                const arrivalMs = Date.now();
                 objectUrlRef.current = url;
                 latestBlobRef.current = frame.blob;
+                lastArrivalLocalMsRef.current = arrivalMs;
                 setDimensions(size);
                 setImageUrl(url);
                 setSequence(frame.sequence);
                 setLastReceivedTimestamp(frame.timestamp);
-                const age = Math.max(0, Date.now() - frame.timestamp);
-                setFrameAgeMs(age);
-                setIsStale(age > 5000);
+                setFrameAgeMs(0);
+                setIsStale(false);
                 setConnectionStatus(deviceId.startsWith('SIM-') ? 'simulator' : 'hardware');
                 setErrorMessage(null);
                 if (old) URL.revokeObjectURL(old);
@@ -143,8 +146,12 @@ export function useWearableFrames({
       } finally {
         streamActive = false;
         if (!controller.signal.aborted) {
-          setIsStale(true);
-          setConnectionStatus('disconnected');
+          const ageSinceArrival =
+            lastArrivalLocalMsRef.current !== null ? Date.now() - lastArrivalLocalMsRef.current : Infinity;
+          if (ageSinceArrival > 5000) {
+            setIsStale(true);
+            setConnectionStatus('disconnected');
+          }
           retry = setTimeout(connect, pollIntervalMs);
         }
       }
@@ -161,10 +168,12 @@ export function useWearableFrames({
   useEffect(() => {
     if (!enabled || lastReceivedTimestamp === null) return;
     const interval = setInterval(() => {
-      const age = Math.max(0, Date.now() - lastReceivedTimestamp);
+      const refTime = lastArrivalLocalMsRef.current ?? lastReceivedTimestamp;
+      const age = Math.max(0, Date.now() - refTime);
       setFrameAgeMs(age);
+      setIsStale(age > 5000);
       if (age > 5000) {
-        setIsStale(true);
+        setConnectionStatus('disconnected');
       }
     }, 1000);
     return () => clearInterval(interval);
@@ -183,10 +192,35 @@ export function useWearableFrames({
     width: number;
     height: number;
   }> => {
-    if (!enabled || !latestBlobRef.current || isStale) {
+    if (!enabled) {
       return { dataUrl: null, timestamp: null, width: 0, height: 0 };
     }
-    const blob = latestBlobRef.current;
+    let blob = latestBlobRef.current;
+    let ts = lastReceivedTimestamp;
+    const arrivalAge =
+      lastArrivalLocalMsRef.current !== null ? Date.now() - lastArrivalLocalMsRef.current : Infinity;
+    if (!blob || isStale || arrivalAge > 5000) {
+      try {
+        const res = await fetch(
+          `/api/device/frame/latest?deviceId=${encodeURIComponent(deviceId)}&rejectStale=true`,
+          { cache: 'no-store' }
+        );
+        if (res.ok) {
+          const freshBlob = await res.blob();
+          const hdrTs = Number(res.headers.get('x-frame-timestamp'));
+          blob = freshBlob;
+          ts = Number.isFinite(hdrTs) && hdrTs > 0 ? hdrTs : Date.now();
+          lastArrivalLocalMsRef.current = Date.now();
+          latestBlobRef.current = freshBlob;
+          setIsStale(false);
+          setFrameAgeMs(0);
+        } else {
+          return { dataUrl: null, timestamp: null, width: 0, height: 0 };
+        }
+      } catch {
+        return { dataUrl: null, timestamp: null, width: 0, height: 0 };
+      }
+    }
     const dataUrl = await new Promise<string | null>((resolve) => {
       const reader = new FileReader();
       reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : null);
@@ -195,11 +229,11 @@ export function useWearableFrames({
     });
     return {
       dataUrl,
-      timestamp: lastReceivedTimestamp,
+      timestamp: ts,
       width: dimensions?.width ?? 640,
       height: dimensions?.height ?? 480,
     };
-  }, [enabled, isStale, lastReceivedTimestamp, dimensions]);
+  }, [deviceId, enabled, isStale, lastReceivedTimestamp, dimensions]);
 
   return {
     imageUrl,
