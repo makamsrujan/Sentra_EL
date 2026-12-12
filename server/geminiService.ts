@@ -9,6 +9,7 @@ import type {
   SentraOperation,
 } from '../src/types/sentra';
 import { evaluateSensorFusion } from '../src/utils/sensorFusion';
+import { isObstacleInquiry } from '../src/utils/parser';
 import { SentraEventStore } from './eventStore';
 import { decodeBase64Image, sanitizeGeminiResponse } from './validation';
 
@@ -126,7 +127,8 @@ CRITICAL GROUNDING & SAFETY RULES:
    - No markdown formatting (no asterisks, hashtags, bullet lists, or raw decimal angles).
    - Use relative clock positions ("at 12 o'clock", "at your 2 o'clock") and human-scale distances ("within arm's reach", "a couple of steps ahead").
    - Bounding boxes [ymin, xmin, ymax, xmax] must be integers on 0-1000 scale matching the attached image.
-6. Tactile reach guidance: ONLY populate reachGuidance when the requested target object is clearly confirmed within arm's reach in the current image.`;
+6. Tactile reach guidance: ONLY populate reachGuidance when the requested target object is clearly confirmed within arm's reach in the current image.
+7. On-demand ToF obstacle reporting: Do NOT volunteer unprompted ToF sensor distance or obstacle warnings unless the user asks about obstacles, path clearance, what is ahead, or safe walking distance. When the user DOES ask if there is an obstacle or whether the path is clear, explicitly check WEARABLE TELEMETRY Forward VL53L0X status and state whether the ToF sensor detects an obstacle and its distance in centimeters.`;
 
 const RESPONSE_SCHEMA = {
   type: Type.OBJECT,
@@ -218,7 +220,7 @@ function resolveOperation(mode: SentraMode, query: string, explicitOp?: SentraOp
     return 'device_status';
   }
   if (mode === 'find' || mode === 'navigate') return 'object_query';
-  if (mode === 'ask' && !/\b(front|see|around|look|room|ahead|door|table|read|what is this)\b/i.test(q)) {
+  if (mode === 'ask' && !isObstacleInquiry(q) && !/\b(front|see|around|look|room|ahead|door|table|read|what is this)\b/i.test(q)) {
     return 'conversation';
   }
   return 'scene_analysis';
@@ -265,6 +267,7 @@ function buildTruthfulDegradedResponse(params: {
   operation: SentraOperation;
   errorCode: AnalysisErrorCode;
   errorMessage: string;
+  query?: string;
   goal?: string | null;
   memory: Array<{ label: string; note: string; room?: string }>;
   hardwareHazard: HazardAlert | null;
@@ -276,6 +279,7 @@ function buildTruthfulDegradedResponse(params: {
     operation,
     errorCode,
     errorMessage,
+    query,
     goal,
     memory,
     hardwareHazard,
@@ -314,6 +318,19 @@ function buildTruthfulDegradedResponse(params: {
     spoken = hasFreshImage
       ? 'The camera is active, but AI Visual Analysis is currently unavailable due to a service error.'
       : 'No current visual analysis is available right now.';
+  }
+
+  if (query && isObstacleInquiry(query)) {
+    if (sensorFusion.forwardStatus === 'valid' && sensorFusion.forwardDistanceCm !== null) {
+      const dist = Math.round(sensorFusion.forwardDistanceCm);
+      if (sensorFusion.forwardObstruction === 'critical' || sensorFusion.forwardObstruction === 'caution') {
+        spoken = `Obstacle detected by the ToF sensor at ${dist} cm straight ahead. ${spoken}`;
+      } else {
+        spoken = `No obstacle is currently detected by the ToF sensor (${dist} cm clear ahead). ${spoken}`;
+      }
+    } else if (hardwareHazard) {
+      spoken = `${hardwareHazard.description} ${spoken}`;
+    }
   }
 
   return {
@@ -603,6 +620,7 @@ export async function runSentraAnalysis(params: {
       errorMessage: staleImageRejected
         ? 'Latest camera frame is stale and was excluded from live visual inspection.'
         : 'No current camera frame available for visual inspection.',
+      query: params.query,
       goal: params.goal,
       memory: params.memory,
       hardwareHazard,
@@ -627,6 +645,7 @@ export async function runSentraAnalysis(params: {
       operation,
       errorCode: 'UNSUPPORTED_MODEL',
       errorMessage: modelValidation.errorMessage!,
+      query: params.query,
       goal: params.goal,
       memory: params.memory,
       hardwareHazard,
@@ -653,6 +672,7 @@ export async function runSentraAnalysis(params: {
       operation,
       errorCode: 'MISSING_API_KEY',
       errorMessage: 'GEMINI_API_KEY is not configured on the server.',
+      query: params.query,
       goal: params.goal,
       memory: params.memory,
       hardwareHazard,
@@ -690,6 +710,11 @@ export async function runSentraAnalysis(params: {
     lines.push(`- Fused Sensor Summary: ${sensorFusion.summaryText}`);
     if (sensorFusion.advisories.length > 0) {
       lines.push(`- Sensor Advisories: ${sensorFusion.advisories.join(' ; ')}`);
+    }
+    if (isObstacleInquiry(params.query)) {
+      lines.push(
+        `- USER ASKED ABOUT OBSTACLES: Forward VL53L0X status=${sensorFusion.forwardStatus}, obstruction=${sensorFusion.forwardObstruction}, distanceCm=${sensorFusion.forwardDistanceCm !== null ? Math.round(sensorFusion.forwardDistanceCm) : 'null'}. State clearly whether the ToF sensor detects an obstacle.`
+      );
     }
   }
 
@@ -808,6 +833,7 @@ export async function runSentraAnalysis(params: {
     operation,
     errorCode: lastError.code,
     errorMessage: lastError.message,
+    query: params.query,
     goal: params.goal,
     memory: params.memory,
     hardwareHazard,

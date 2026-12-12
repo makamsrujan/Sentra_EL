@@ -25,6 +25,7 @@ import {
 } from './types/sentra';
 import type { CameraSourceType, PathSafetyStatus } from './types/deviceProtocol';
 import { parseVoiceIntent } from './utils/parser';
+import { evaluateSensorFusion } from './utils/sensorFusion';
 import {
   isSpeaking,
   playChime,
@@ -361,21 +362,64 @@ export default function App() {
   const activeDeviceRef = useRef(activeDevice);
   activeDeviceRef.current = activeDevice;
 
-  // Clear stale vision hazard automatically if ToF recovers cleanly
+  // Actively track ToF obstacle state silently; only speak about it when the user asks
   useEffect(() => {
-    if (!activeDevice || !activeDevice.connected) return;
-    const fwd = activeDevice.sensors.forwardDistanceCm;
-    const down = activeDevice.sensors.downwardDistanceMm;
-    const criticalCm = activeDevice.runtimeConfig?.proximityCriticalCm ?? 45;
-    if (
-      activeHazard &&
-      (activeHazard.source === 'sensor_hardware' || activeHazard.source === 'sensor_simulator') &&
-      (fwd == null || fwd >= criticalCm) &&
-      (down == null || down <= 200)
-    ) {
-      setActiveHazard(null);
+    if (!activeDevice || !activeDevice.connected) {
+      setActiveHazard((prev) =>
+        prev && (prev.source === 'sensor_hardware' || prev.source === 'sensor_simulator') ? null : prev
+      );
+      return;
     }
-  }, [activeDevice, activeHazard]);
+
+    const fusion = evaluateSensorFusion(activeDevice);
+    const source: HazardAlert['source'] =
+      activeDevice.sourceMode === 'simulator' ? 'sensor_simulator' : 'sensor_hardware';
+
+    if (
+      (fusion.forwardObstruction === 'critical' || fusion.forwardObstruction === 'caution') &&
+      fusion.forwardDistanceCm !== null
+    ) {
+      const dist = Math.round(fusion.forwardDistanceCm);
+      const nextSeverity = fusion.forwardObstruction;
+      const nextId = `tof-${nextSeverity}-${activeDevice.lastSequence ?? 'live'}`;
+      const nextDescription =
+        nextSeverity === 'critical'
+          ? `ToF sensor detects an obstacle at ${dist} cm straight ahead.`
+          : `ToF sensor detects an obstacle at ${dist} cm ahead.`;
+      setActiveHazard((prev) => {
+        if (
+          prev &&
+          prev.id === nextId &&
+          prev.severity === nextSeverity &&
+          prev.description === nextDescription &&
+          prev.source === source
+        ) {
+          return prev;
+        }
+        return {
+          id: nextId,
+          type: 'obstacle',
+          severity: nextSeverity,
+          description: nextDescription,
+          clockPosition: "12 o'clock",
+          source,
+          timestamp: activeDevice.lastTelemetryAt ?? Date.now(),
+        };
+      });
+      return;
+    }
+
+    setActiveHazard((prev) => {
+      if (
+        prev &&
+        (prev.source === 'sensor_hardware' || prev.source === 'sensor_simulator') &&
+        (activeDevice.sensors.downwardDistanceMm == null || activeDevice.sensors.downwardDistanceMm <= 200)
+      ) {
+        return null;
+      }
+      return prev;
+    });
+  }, [activeDevice]);
 
   // Hardware-level alerts can NEVER be overridden to safe by vision status
   const effectivePathStatus: PathSafetyStatus = useMemo(() => {
@@ -870,6 +914,11 @@ export default function App() {
 
       const intent = parseVoiceIntent(trimmed);
 
+      if (liveVoiceStatusRef.current === 'connected' && liveVoiceSendTextRef.current) {
+        const sent = await liveVoiceSendTextRef.current(trimmed);
+        if (sent) return;
+      }
+
       if ((intent.mode === 'find' || intent.mode === 'navigate') && intent.goal) {
         const heading = cameraRef.current?.heading ?? activeDeviceRef.current?.sensors.imu?.heading ?? null;
         const initialStep: VerificationStep = {
@@ -921,6 +970,7 @@ export default function App() {
 
   const liveVoiceConnectRef = useRef<(() => Promise<void>) | null>(null);
   const liveVoiceStatusRef = useRef<string>('idle');
+  const liveVoiceSendTextRef = useRef<((text: string) => Promise<boolean>) | null>(null);
 
   const handleWakeDetected = useCallback(() => {
     stopSpeaking();
@@ -979,6 +1029,7 @@ export default function App() {
 
   liveVoiceConnectRef.current = liveVoice.connect;
   liveVoiceStatusRef.current = liveVoice.status;
+  liveVoiceSendTextRef.current = liveVoice.sendTextTurn;
 
   const handleToggleLiveVoice = useCallback(async () => {
     if (liveVoice.status === 'connected' || liveVoice.status === 'connecting') {

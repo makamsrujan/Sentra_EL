@@ -10,6 +10,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { hasAccess, sameOrigin } from './access';
 import { validateJpegBuffer } from './validation';
 import { evaluateSensorFusion } from '../src/utils/sensorFusion';
+import { isObstacleInquiry } from '../src/utils/parser';
 import type { DeviceGateway } from './deviceGateway';
 import type { SentraEventStore } from './eventStore';
 import { isGeminiApiKeyConfigured } from './geminiService';
@@ -23,7 +24,7 @@ const SENTRA_LIVE_SYSTEM_INSTRUCTION = `Respond only when the user speaks or ask
 GROUNDING & HARDWARE RULES:
 1. Ground visual claims strictly in the live camera frames attached to this session. Never invent objects, doors, stairs, or safe walking paths not seen right now.
 2. Baseline wearable hardware has ONE forward-facing VL53L0X ToF sensor and a 6-axis GY-521 MPU6050 IMU (no compass heading, no downward drop-off sensor). Never claim downward cliff/drop-off safety unless the optional sensor is explicitly reported active.
-3. Call get_wearable_telemetry whenever the user asks about distance, obstacles, battery, pitch, or wearable health.
+3. ON-DEMAND OBSTACLE DETECTION: Never announce ToF obstacle readings unless the user asks. Whenever the user asks whether there is an obstacle, anything ahead/in front, whether the path is clear, safe to walk, or about distance/battery/pitch/wearable health, you MUST call get_wearable_telemetry before answering. If obstacleDetected is true (forwardObstruction is critical or caution), warn the user clearly that the ToF sensor detects an obstacle and state forwardDistanceCm in centimeters; if forwardToFStatus is valid and obstacleDetected is false, state that no close obstacle is detected by the ToF sensor along with its distance in centimeters.
 4. Call capture_wearable_snapshot when the user asks to inspect surroundings using the paired ESP32-CAM camera and no fresh frame arrived in the last 2 seconds.
 5. Call save_contextual_memory when the user asks you to remember where an item or place is located. Call find_contextual_memory when asked to recall one; saved locations are past observations, not confirmation of the current scene.
 6. Speak concisely in 1 to 2 calm sentences using clock positions ("at 12 o'clock") and human-scale distances ("within arm's reach", "about 1 meter ahead").`;
@@ -238,6 +239,8 @@ export function attachLiveVoiceWebSocket(params: {
                   const dev = params.gateway.getLiveState(targetId);
                   const fusion = evaluateSensorFusion(dev);
                   const frameStatus = params.gateway.getFrameStatus(targetId);
+                  const obstacleDetected =
+                    fusion.forwardObstruction === 'critical' || fusion.forwardObstruction === 'caution';
                   return {
                     id: call.id,
                     name: call.name,
@@ -246,6 +249,12 @@ export function attachLiveVoiceWebSocket(params: {
                       deviceId: targetId,
                       sourceMode: dev?.sourceMode ?? 'disconnected',
                       batteryPercent: dev?.batteryPercent ?? null,
+                      obstacleDetected,
+                      obstacleSeverity: fusion.forwardObstruction,
+                      forwardDistanceCm: fusion.forwardDistanceCm,
+                      forwardToFStatus: fusion.forwardStatus,
+                      cautionThresholdCm: dev?.runtimeConfig?.proximityCautionCm ?? 100,
+                      criticalThresholdCm: dev?.runtimeConfig?.proximityCriticalCm ?? 45,
                       sensorFusion: fusion,
                       cameraFrameFresh: Boolean(frameStatus.frameAvailable && !frameStatus.stale),
                       cameraFrameAgeMs: frameStatus.frameAgeMs,
@@ -460,7 +469,20 @@ export function attachLiveVoiceWebSocket(params: {
         }
 
         if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
-          session.sendRealtimeInput({ text: msg.text.trim() });
+          const userText = msg.text.trim();
+          if (isObstacleInquiry(userText)) {
+            const dev = params.gateway.getLiveState(activeDeviceId);
+            const fusion = evaluateSensorFusion(dev);
+            const distText =
+              fusion.forwardStatus === 'valid' && fusion.forwardDistanceCm !== null
+                ? `${Math.round(fusion.forwardDistanceCm)} cm (${fusion.forwardObstruction})`
+                : `${fusion.forwardStatus} (no valid distance)`;
+            session.sendRealtimeInput({
+              text: `${userText}\n[Live VL53L0X ToF check for this question: status=${fusion.forwardStatus}, distance=${distText}]`,
+            });
+          } else {
+            session.sendRealtimeInput({ text: userText });
+          }
           return;
         }
 

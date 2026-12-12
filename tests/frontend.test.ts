@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { computeObjectCoverBox } from '../src/services/cameraService';
-import { parseVoiceIntent } from '../src/utils/parser';
+import { isObstacleInquiry, parseVoiceIntent } from '../src/utils/parser';
 import { analyzeLocalScene } from '../src/utils/localVision';
 import { clampBox2d } from '../server/validation';
 
@@ -28,6 +28,9 @@ describe('SENTRA Frontend Perception Utilities & Bounding Box Geometry', () => {
     expect(parseVoiceIntent('Find my water bottle').operation).toBe('object_query');
     expect(parseVoiceIntent('Find my water bottle').goal).toBe('water bottle');
     expect(parseVoiceIntent('Describe what is in front of me').operation).toBe('scene_analysis');
+    expect(parseVoiceIntent('Is there an obstacle?').operation).toBe('scene_analysis');
+    expect(isObstacleInquiry('Is there an obstacle?')).toBe(true);
+    expect(isObstacleInquiry('Read this bottle label')).toBe(false);
     expect(parseVoiceIntent('Tell me a quick reminder about posture').operation).toBe('conversation');
   });
 

@@ -1,5 +1,11 @@
 import { ParsedVoiceIntent } from '../types/sentra';
 
+export function isObstacleInquiry(query: string): boolean {
+  return /\b(is there (?:an? )?obstacles?|any obstacles?|check (?:for )?obstacles?|obstacles?(?: ahead| in front)?|blocking my path|path (?:is )?clear|(?:is )?(?:the |my )?(?:path|way) clear|safe to walk|clear to step|anything (?:in my way|in front|ahead)|something (?:in front|ahead)|tof(?: sensor| reading| distance)?)\b/i.test(
+    query
+  );
+}
+
 export function parseVoiceIntent(query: string): ParsedVoiceIntent {
   const clean = query
     .trim()
@@ -63,11 +69,7 @@ export function parseVoiceIntent(query: string): ParsedVoiceIntent {
   }
 
   // 5. Pathway & Obstacle inspection
-  if (
-    /\b(blocking my path|path is clear|is my way clear|is it safe to walk|anything in my way|is the path clear|clear to step|obstacle ahead)\b/i.test(
-      lower
-    )
-  ) {
+  if (isObstacleInquiry(lower)) {
     return {
       mode: 'describe',
       operation: 'scene_analysis',

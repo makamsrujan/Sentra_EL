@@ -471,13 +471,14 @@ describe('SENTRA Backend Gateway, Auth, Persistence & Safety', () => {
     expect(noImgData.pathStatus).toBe('observation_unavailable');
 
     // When primary hardware still has an active 28cm obstacle hazard and no frame -> confirmed_sensor_alert preserved
+    // Does not speak ToF obstacle text unprompted when user did not ask about obstacles
     const hwHazardNoImgRes = await fetch(`${baseUrl}/api/sentra/analyze`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         mode: 'describe',
         operation: 'scene_analysis',
-        query: 'What is ahead?',
+        query: 'Describe this spot',
         image: null,
         wearableDeviceId: deviceId,
       }),
@@ -485,6 +486,22 @@ describe('SENTRA Backend Gateway, Auth, Persistence & Safety', () => {
     const hwHazardNoImg = await hwHazardNoImgRes.json();
     expect(hwHazardNoImg.pathStatus).toBe('confirmed_sensor_alert');
     expect(hwHazardNoImg.hazard).not.toBeNull();
+    expect(hwHazardNoImg.spokenResponse).not.toContain('28 cm');
+
+    // When user explicitly asks if there is an obstacle, active ToF obstacle is reported
+    const obstacleAskRes = await fetch(`${baseUrl}/api/sentra/analyze`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'describe',
+        operation: 'scene_analysis',
+        query: 'Is there an obstacle?',
+        image: null,
+        wearableDeviceId: deviceId,
+      }),
+    });
+    const obstacleAsk = await obstacleAskRes.json();
+    expect(obstacleAsk.spokenResponse).toContain('Obstacle detected by the ToF sensor at 28 cm');
 
     // With image but no GEMINI_API_KEY -> MISSING_API_KEY
     const dataUrl = `data:image/jpeg;base64,${VALID_JPEG_HEADER.toString('base64')}`;
